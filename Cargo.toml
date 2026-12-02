@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/plugin"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[profile.release]
+panic = "abort"   # never unwind into OMSI (a Delphi/Win32 host)
+lto = true
+opt-level = "s"

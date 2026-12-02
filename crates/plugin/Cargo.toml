@@ -1,0 +1,13 @@
+[package]
+name = "omsi_ibis_mirror"
+description = "OMSI 2 plugin that mirrors IBIS variables to a log (milestone 1) and later to a phone."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "omsi_ibis_mirror"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Milestone 1 is std-only on purpose: nothing to go wrong inside OMSI's process.

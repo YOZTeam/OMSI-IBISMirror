@@ -1,0 +1,29 @@
+Milestone 1 test config. Copy this file and omsi_ibis_mirror.dll into OMSI 2\plugins\
+The names below are CANDIDATES taken from forum posts and add-on docs. A name the bus
+does not have is skipped by OMSI, so unknown names are harmless. Check each bus's own
+varlist / stringvarlist files and the log to see which ones actually receive values.
+
+[dll]
+omsi_ibis_mirror.dll
+
+[varlist]
+4
+Velocity
+door_0
+IBIS_LineCourse
+IBIS_TerminusIndex
+
+[stringvarlist]
+5
+IBIS
+IBIS_cabindisplay
+IBIS_busstop_name
+IBIS_terminus_name
+INEO_DataTransferVehicleNumber
+
+[systemvarlist]
+1
+Time
+
+[triggers]
+0

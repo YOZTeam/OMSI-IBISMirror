@@ -1,0 +1,6 @@
+[build]
+# OMSI 2 is a 32-bit process, so the plugin DLL must be 32-bit too.
+target = "i686-pc-windows-msvc"
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
