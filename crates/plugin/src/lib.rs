@@ -13,17 +13,22 @@
 //!   AccessTrigger(index: u16, active: *mut bool)
 //! `index` is the position in the matching list of the plugin's .opl file.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const OPL_NAME: &str = "omsi_ibis_mirror.opl";
 const LOG_NAME: &str = "omsi_ibis_mirror.log";
+/// Test channel for milestone 1.5: write trigger names into this file to "press" them.
+const CMD_NAME: &str = "omsi_ibis_mirror.cmd";
+/// How many frames a pressed key stays active (rising edge on the first, release after the last).
+const PRESS_FRAMES: u8 = 3;
 /// Longest string we keep per string variable (characters).
 const MAX_STR_CHARS: usize = 512;
 
@@ -84,6 +89,8 @@ struct State {
     sysvars: Vec<AtomicU32>,
     /// Strings change rarely. The callback uses `try_lock` and skips a frame if busy.
     strings: Vec<Mutex<String>>,
+    /// Frames left to hold each trigger active; set by the logger thread, consumed in AccessTrigger.
+    press: Vec<AtomicU8>,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
     dir: PathBuf,
@@ -133,12 +140,32 @@ fn dll_dir() -> PathBuf {
 
 // ------------------------------------------------------------------ logger thread
 
+/// Splits a command file into trigger indexes (case-insensitive) and unknown words.
+fn parse_keys(text: &str, triggers: &[String]) -> (Vec<usize>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut unknown = Vec::new();
+    for word in text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+    {
+        match triggers.iter().position(|t| t.eq_ignore_ascii_case(word)) {
+            Some(i) => found.push(i),
+            None => unknown.push(word.to_string()),
+        }
+    }
+    (found, unknown)
+}
+
 fn logger_loop(state: &'static State) {
     let started = Instant::now();
-    let path = state.dir.join(LOG_NAME);
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+    let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.dir.join(LOG_NAME))
+    else {
         return;
     };
+    let cmd_path = state.dir.join(CMD_NAME);
     let _ = writeln!(
         file,
         "--- session start: {} vars, {} string vars, {} system vars, {} triggers",
@@ -149,44 +176,85 @@ fn logger_loop(state: &'static State) {
     );
 
     let mut last_vars = vec![f32::NAN.to_bits(); state.vars.len()];
-    let mut last_sys = vec![f32::NAN.to_bits(); state.sysvars.len()];
+    let mut last_sys = vec![f32::NAN; state.sysvars.len()];
     let mut last_str: Vec<String> = vec![String::new(); state.strings.len()];
+    let mut str_seen = vec![false; state.strings.len()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut tick: u64 = 0;
 
+    // One tick = 50 ms. Logging and the command file every 250 ms, one key press every 150 ms.
     while !state.stop.load(Ordering::Relaxed) {
         let t = started.elapsed().as_secs_f32();
 
-        for (i, a) in state.vars.iter().enumerate() {
-            let bits = a.load(Ordering::Relaxed);
-            if bits != last_vars[i] {
-                last_vars[i] = bits;
-                let _ = writeln!(file, "[{t:8.2}] var    {} = {}", state.lists.vars[i], f32::from_bits(bits));
+        if tick % 5 == 0 {
+            for (i, a) in state.vars.iter().enumerate() {
+                let bits = a.load(Ordering::Relaxed);
+                if bits != last_vars[i] {
+                    last_vars[i] = bits;
+                    let _ = writeln!(file, "[{t:8.2}] var    {} = {}", state.lists.vars[i], f32::from_bits(bits));
+                }
             }
-        }
-        for (i, a) in state.sysvars.iter().enumerate() {
-            let bits = a.load(Ordering::Relaxed);
-            if bits != last_sys[i] {
-                last_sys[i] = bits;
-                let _ = writeln!(file, "[{t:8.2}] sysvar {} = {}", state.lists.sysvars[i], f32::from_bits(bits));
+            // System variables like Time change every frame: log only changes of 1.0 or more.
+            for (i, a) in state.sysvars.iter().enumerate() {
+                let cur = f32::from_bits(a.load(Ordering::Relaxed));
+                if cur.is_nan() {
+                    continue;
+                }
+                if last_sys[i].is_nan() || (cur - last_sys[i]).abs() >= 1.0 {
+                    last_sys[i] = cur;
+                    let _ = writeln!(file, "[{t:8.2}] sysvar {} = {cur}", state.lists.sysvars[i]);
+                }
             }
-        }
-        for (i, m) in state.strings.iter().enumerate() {
-            // Blocking lock is fine here: this is not OMSI's thread.
-            let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
-            if cur != last_str[i] {
-                let _ = writeln!(file, "[{t:8.2}] string {} = {cur:?}", state.lists.strings[i]);
-                last_str[i] = cur;
+            for (i, m) in state.strings.iter().enumerate() {
+                // A blocking lock is fine here: this is not OMSI's thread.
+                let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
+                if !cur.is_empty() {
+                    str_seen[i] = true;
+                }
+                if cur != last_str[i] {
+                    let _ = writeln!(file, "[{t:8.2}] string {} = {cur:?}", state.lists.strings[i]);
+                    last_str[i] = cur;
+                }
             }
-        }
-        let _ = file.flush();
 
-        // 250 ms tick, but wake often so PluginFinalize never waits long.
-        for _ in 0..5 {
-            if state.stop.load(Ordering::Relaxed) {
-                break;
+            // Test channel: trigger names written to the .cmd file are queued, then the file is removed.
+            if let Ok(text) = std::fs::read_to_string(&cmd_path) {
+                let _ = std::fs::remove_file(&cmd_path);
+                let (keys, unknown) = parse_keys(&text, &state.lists.triggers);
+                queue.extend(keys);
+                for word in unknown {
+                    let _ = writeln!(file, "[{t:8.2}] key    unknown trigger {word:?} (not in [triggers])");
+                }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            let _ = file.flush();
         }
+
+        if tick % 3 == 0 {
+            if let Some(i) = queue.pop_front() {
+                state.press[i].store(PRESS_FRAMES, Ordering::Relaxed);
+                let _ = writeln!(file, "[{t:8.2}] key    press {}", state.lists.triggers[i]);
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+        tick += 1;
     }
+
+    // Which listed names never delivered anything? Those do not exist on this bus.
+    let never_vars: Vec<&str> = state
+        .vars
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.load(Ordering::Relaxed) == f32::NAN.to_bits())
+        .map(|(i, _)| state.lists.vars[i].as_str())
+        .collect();
+    let never_strs: Vec<&str> = str_seen
+        .iter()
+        .enumerate()
+        .filter(|(_, seen)| !**seen)
+        .map(|(i, _)| state.lists.strings[i].as_str())
+        .collect();
+    let _ = writeln!(file, "--- never received a value: vars {never_vars:?}; strings (never non-empty) {never_strs:?}");
     let _ = writeln!(file, "--- session end");
     let _ = file.flush();
 }
@@ -208,6 +276,7 @@ pub extern "system" fn PluginStart(_owner: *mut c_void) {
         vars: new_floats(lists.vars.len()),
         sysvars: new_floats(lists.sysvars.len()),
         strings: (0..lists.strings.len()).map(|_| Mutex::new(String::new())).collect(),
+        press: (0..lists.triggers.len()).map(|_| AtomicU8::new(0)).collect(),
         lists,
         stop: AtomicBool::new(false),
         thread: Mutex::new(None),
@@ -307,15 +376,22 @@ pub unsafe extern "system" fn AccessStringVariable(index: u16, text: *const u16,
     }
 }
 
-/// Called every frame for each entry of `[triggers]`. Milestone 1 never fires triggers.
+/// Called every frame for each entry of `[triggers]`. A key press is `active = true`
+/// for PRESS_FRAMES frames (OMSI fires the trigger on the rising edge), then false.
 ///
 /// # Safety
 /// OMSI passes a valid pointer; we null-check.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn AccessTrigger(_index: u16, active: *mut bool) {
-    if !active.is_null() {
-        unsafe { *active = false };
+pub unsafe extern "system" fn AccessTrigger(index: u16, active: *mut bool) {
+    if active.is_null() {
+        return;
     }
+    let on = STATE
+        .get()
+        .and_then(|st| st.press.get(index as usize))
+        .map(|p| p.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok())
+        .unwrap_or(false);
+    unsafe { *active = on };
 }
 
 // ------------------------------------------------------------------------ tests
@@ -340,5 +416,13 @@ mod tests {
         let l = parse_opl("[varlist]\n3\nVelocity\n[stringvarlist]\n1\nIBIS\n");
         assert_eq!(l.vars, ["Velocity"]);
         assert_eq!(l.strings, ["IBIS"]);
+    }
+
+    #[test]
+    fn command_words_map_to_trigger_indexes() {
+        let names: Vec<String> = ["IBIS_0", "IBIS_7", "IBIS_eingabe"].map(String::from).to_vec();
+        let (keys, unknown) = parse_keys("ibis_7, IBIS_0\nIBIS_eingabe nope", &names);
+        assert_eq!(keys, [1, 0, 2]);
+        assert_eq!(unknown, ["nope"]);
     }
 }
