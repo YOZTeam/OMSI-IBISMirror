@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>IBIS mirror</title>
+<style>
+  :root {
+    --housing: #cfc9b8;
+    --housing-edge: #b3ac97;
+    --frame: #353835;
+    --lcd: #c9d18c;
+    --lcd-ink: #1f2a12;
+    --lcd-cell: rgba(31, 42, 18, .08);
+    --key: #2e3132;
+    --key-ink: #ece7d8;
+    --key-mode: #46555f;
+    --key-ok: #3b6647;
+    --key-clear: #86392c;
+    --lcd-font: "Cascadia Mono", Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+    --ui-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--housing);
+    color: #2b2b27;
+    font-family: var(--ui-font);
+    padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+             max(18px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+    display: flex;
+    justify-content: center;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+  }
+  main { width: 100%; max-width: 460px; display: flex; flex-direction: column; gap: 14px; }
+
+  header { display: flex; align-items: center; justify-content: space-between; font-size: .95rem; }
+  header strong { font-weight: 650; letter-spacing: .01em; }
+  #conn { display: inline-flex; align-items: center; gap: 7px; color: #5b584c; }
+  #conn::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #a4402f; }
+  #conn.on::before { background: #3b7a4d; }
+
+  /* The one memorable thing: the display window. */
+  .window {
+    background: var(--frame);
+    padding: 10px;
+    border-radius: 6px;
+    box-shadow: inset 0 2px 5px rgba(0,0,0,.5), 0 1px 0 rgba(255,255,255,.55);
+  }
+  #lcd {
+    container-type: inline-size;
+    background: var(--lcd);
+    border-radius: 3px;
+    padding: 3.2cqw 2.4cqw;
+    box-shadow: inset 0 0 14px rgba(31,42,18,.28);
+    display: flex; flex-direction: column; gap: 5px;
+    --cols: 20;
+  }
+  .row { display: grid; grid-template-columns: repeat(var(--cols), 1fr); gap: 2px; }
+  .cell {
+    aspect-ratio: 5 / 8;
+    background: var(--lcd-cell);
+    color: var(--lcd-ink);
+    font-family: var(--lcd-font);
+    font-weight: 700;
+    font-size: calc(94cqw / var(--cols) * 1.05);
+    line-height: 1;
+    display: grid; place-items: center;
+    white-space: pre;
+  }
+  #lcd.off .cell { color: transparent; }
+
+  .info { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: .86rem; color: #4a483d; }
+  .info div { background: rgba(255,255,255,.28); border-radius: 5px; padding: 7px 10px; min-height: 2.6em; }
+  .info small { display: block; color: #6c695b; font-size: .74rem; margin-bottom: 1px; }
+  .info b { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .pad { display: grid; gap: 9px; }
+  .pad .line { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+  button {
+    font: inherit; font-size: 1.15rem; font-weight: 600;
+    color: var(--key-ink);
+    background: var(--key);
+    border: 0; border-radius: 7px;
+    min-height: 54px;
+    box-shadow: 0 3px 0 rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.12);
+    transition: transform .05s, box-shadow .05s;
+    -webkit-tap-highlight-color: transparent;
+    cursor: pointer;
+  }
+  button.mode { background: var(--key-mode); font-size: .9rem; }
+  button.stop { background: #5a5a4c; font-size: .95rem; }
+  button.ok { background: var(--key-ok); }
+  button.clear { background: var(--key-clear); font-size: .95rem; }
+  button.down, button:active { transform: translateY(2px); box-shadow: 0 1px 0 rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.08); }
+  button:disabled { opacity: .35; }
+  button:focus-visible { outline: 3px solid #1f5f9a; outline-offset: 2px; }
+  #msg { min-height: 1.2em; font-size: .85rem; color: #6a3a2f; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <strong>IBIS-2 mirror</strong>
+    <span id="conn">Connecting</span>
+  </header>
+
+  <div class="window"><div id="lcd" class="off" role="img" aria-label="IBIS display"></div></div>
+
+  <div class="info">
+    <div><small>Mode</small><b id="mode">-</b></div>
+    <div><small>Delay</small><b id="delay">-</b></div>
+    <div style="grid-column: 1 / -1"><small>Interior display</small><b id="cab">-</b></div>
+  </div>
+
+  <div class="pad" id="pad"></div>
+  <div id="msg" aria-live="polite"></div>
+</main>
+
+<script>
+(() => {
+  const LAYOUT = [
+    [["Line/Course", "IBIS_setmode_linie_kurs", "mode"], ["Route", "IBIS_setmode_route", "mode"], ["Destination", "IBIS_setmode_ziel", "mode"]],
+    [["1", "IBIS_1"], ["2", "IBIS_2"], ["3", "IBIS_3"]],
+    [["4", "IBIS_4"], ["5", "IBIS_5"], ["6", "IBIS_6"]],
+    [["7", "IBIS_7"], ["8", "IBIS_8"], ["9", "IBIS_9"]],
+    [["Clear", "IBIS_loeschen", "clear"], ["0", "IBIS_0"], ["OK", "IBIS_eingabe", "ok"]],
+    [["Prev stop", "IBIS_rueck", "stop"], ["Next stop", "IBIS_vor", "stop"], ["Next, silent", "IBIS_vor_stumm", "stop"]],
+  ];
+  const MODES = { 0: "Idle", 1: "Line/Course", 2: "Route", 3: "Destination", 4: "Route error", 6: "Destination error", 8: "Destination shown" };
+
+  const $ = (id) => document.getElementById(id);
+  const lcd = $("lcd"), pad = $("pad");
+  const state = { vars: {}, sys: {}, str: {}, keys: [] };
+  let ws = null, retry = 0, rows = [];
+
+  // ---- keypad
+  const buttons = {};
+  for (const line of LAYOUT) {
+    const div = document.createElement("div");
+    div.className = "line";
+    for (const [label, trigger, kind] of line) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.disabled = true;
+      if (kind) b.classList.add(kind);
+      b.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        b.classList.add("down");
+        if (navigator.vibrate) navigator.vibrate(8);
+        press(trigger);
+      });
+      for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => b.classList.remove("down"));
+      buttons[trigger] = b;
+      div.appendChild(b);
+    }
+    pad.appendChild(div);
+  }
+  function press(trigger) {
+    if (ws && ws.readyState === 1) ws.send("key " + trigger);
+  }
+
+  // ---- display
+  function ensureRows(cols) {
+    if (rows.length && rows[0].length === cols) return;
+    lcd.style.setProperty("--cols", cols);
+    lcd.textContent = "";
+    rows = [0, 1].map(() => {
+      const row = document.createElement("div");
+      row.className = "row";
+      const cells = Array.from({ length: cols }, () => {
+        const c = document.createElement("span");
+        c.className = "cell";
+        row.appendChild(c);
+        return c;
+      });
+      lcd.appendChild(row);
+      return cells;
+    });
+  }
+  function render() {
+    const text = state.str.IBIS || "";
+    const [top = "", bottom = ""] = text.split("@");
+    // IBIS-2 has 20 characters per line, IBIS-1 has 16: follow whatever the bus sends.
+    const cols = Math.min(40, Math.max(16, top.length, bottom.length)) || 20;
+    ensureRows(cols);
+    [top, bottom].forEach((line, r) => {
+      for (let i = 0; i < cols; i++) rows[r][i].textContent = line[i] === undefined || line[i] === " " ? "" : line[i];
+    });
+    lcd.classList.toggle("off", text === "");
+
+    const mode = state.vars.IBIS_mode;
+    $("mode").textContent = mode === undefined ? "-" : (MODES[mode] || "Mode " + mode);
+    const s = state.str;
+    $("delay").textContent = s.IBIS_Delay_min === undefined ? "-" : `${(s.IBIS_Delay_state || "").trim()}${(s.IBIS_Delay_min || "").trim() || "0"}:${s.IBIS_Delay_sec || "0"}`;
+    $("cab").textContent = s.IBIS_cabindisplay || "-";
+    for (const [trigger, b] of Object.entries(buttons)) b.disabled = !(ws && ws.readyState === 1 && state.keys.includes(trigger));
+  }
+
+  // ---- connection
+  function setConn(on) {
+    const el = $("conn");
+    el.textContent = on ? "Connected" : "Reconnecting";
+    el.classList.toggle("on", on);
+    $("msg").textContent = on ? "" : "Lost the connection to the PC. Check that OMSI is running and both are on the same Wi-Fi.";
+  }
+  function connect() {
+    ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+    ws.onopen = () => { retry = 0; setConn(true); };
+    ws.onmessage = (e) => {
+      let m;
+      try { m = JSON.parse(e.data); } catch { return; }
+      if (m.t === "full") { state.vars = m.vars; state.sys = m.sys; state.str = m.str; state.keys = m.keys; }
+      else if (m.t === "d") { Object.assign(state.vars, m.vars); Object.assign(state.sys, m.sys); Object.assign(state.str, m.str); }
+      render();
+    };
+    ws.onclose = () => { setConn(false); render(); setTimeout(connect, Math.min(3000, 500 + 500 * retry++)); };
+  }
+  render();
+  connect();
+})();
+</script>
+</body>
+</html>

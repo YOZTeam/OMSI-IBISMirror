@@ -1,4 +1,4 @@
-//! omsi_ibis_mirror — milestone 1.
+//! omsi_ibis_mirror — milestone 2 (variables mirrored to phones over a small built-in web server).
 //!
 //! OMSI calls the exported functions below on its main thread, once per frame
 //! per listed variable. They must be tiny: copy the value into shared state and
@@ -13,13 +13,15 @@
 //!   AccessTrigger(index: u16, active: *mut bool)
 //! `index` is the position in the matching list of the plugin's .opl file.
 
+mod server;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,11 +38,11 @@ const MAX_STR_CHARS: usize = 512;
 
 /// The lists declared in our .opl file, in file order (the order defines the indexes).
 #[derive(Default, Debug)]
-struct Lists {
-    vars: Vec<String>,
-    strings: Vec<String>,
-    sysvars: Vec<String>,
-    triggers: Vec<String>,
+pub(crate) struct Lists {
+    pub vars: Vec<String>,
+    pub strings: Vec<String>,
+    pub sysvars: Vec<String>,
+    pub triggers: Vec<String>,
 }
 
 /// Parses the OPL layout: `[tag]`, then a count, then that many names.
@@ -82,18 +84,23 @@ fn parse_opl(text: &str) -> Lists {
 
 // ----------------------------------------------------------------- shared state
 
-struct State {
-    lists: Lists,
-    /// f32 bit patterns, written by OMSI's callbacks, read by the logger thread.
-    vars: Vec<AtomicU32>,
-    sysvars: Vec<AtomicU32>,
+pub(crate) struct State {
+    pub lists: Lists,
+    /// f32 bit patterns, written by OMSI's callbacks, read by the worker thread.
+    pub vars: Vec<AtomicU32>,
+    pub sysvars: Vec<AtomicU32>,
     /// Strings change rarely. The callback uses `try_lock` and skips a frame if busy.
-    strings: Vec<Mutex<String>>,
-    /// Frames left to hold each trigger active; set by the logger thread, consumed in AccessTrigger.
-    press: Vec<AtomicU8>,
-    stop: AtomicBool,
-    thread: Mutex<Option<JoinHandle<()>>>,
-    dir: PathBuf,
+    pub strings: Vec<Mutex<String>>,
+    /// Frames left to hold each trigger active; set by the worker, consumed in AccessTrigger.
+    pub press: Vec<AtomicU8>,
+    /// Trigger indexes waiting to be pressed (from a phone or the .cmd file).
+    pub keyq: Mutex<VecDeque<usize>>,
+    /// One channel per connected phone; the worker broadcasts changes through them.
+    pub subs: Mutex<Vec<mpsc::Sender<String>>>,
+    /// Every thread we start, so PluginFinalize can join them before the DLL is unloaded.
+    pub threads: Mutex<Vec<JoinHandle<()>>>,
+    pub stop: AtomicBool,
+    pub dir: PathBuf,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -101,6 +108,114 @@ static STATE: OnceLock<State> = OnceLock::new();
 fn new_floats(n: usize) -> Vec<AtomicU32> {
     // NaN marks "never received", so the first real value always shows as a change.
     (0..n).map(|_| AtomicU32::new(f32::NAN.to_bits())).collect()
+}
+
+// ----------------------------------------------------------------------- JSON bits
+
+fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Appends `"name":raw` to a JSON object body, with a comma if it is not the first entry.
+fn push_kv(buf: &mut String, name: &str, raw: &str) {
+    if !buf.is_empty() {
+        buf.push(',');
+    }
+    json_str(buf, name);
+    buf.push(':');
+    buf.push_str(raw);
+}
+
+fn num_map(names: &[String], vals: &[AtomicU32]) -> String {
+    let mut o = String::new();
+    for (i, a) in vals.iter().enumerate() {
+        let v = f32::from_bits(a.load(Ordering::Relaxed));
+        if v.is_finite() {
+            push_kv(&mut o, &names[i], &format!("{v}"));
+        }
+    }
+    o
+}
+
+impl State {
+    /// Sends one message to every connected phone; drops phones that have gone away.
+    pub(crate) fn broadcast(&self, msg: &str) {
+        if let Ok(mut subs) = self.subs.lock() {
+            subs.retain(|tx| tx.send(msg.to_string()).is_ok());
+        }
+    }
+
+    /// Queues a key press by trigger name. False if the name is unknown or the queue is full.
+    pub(crate) fn queue_key(&self, name: &str) -> bool {
+        let Some(i) = self.lists.triggers.iter().position(|t| t.eq_ignore_ascii_case(name)) else {
+            return false;
+        };
+        match self.keyq.lock() {
+            Ok(mut q) if q.len() < 64 => {
+                q.push_back(i);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Everything a phone needs right after connecting.
+    pub(crate) fn snapshot_json(&self) -> String {
+        let mut keys = String::new();
+        for (i, k) in self.lists.triggers.iter().enumerate() {
+            if i > 0 {
+                keys.push(',');
+            }
+            json_str(&mut keys, k);
+        }
+        let vars = num_map(&self.lists.vars, &self.vars);
+        let sys = num_map(&self.lists.sysvars, &self.sysvars);
+        let mut strs = String::new();
+        for (i, m) in self.strings.iter().enumerate() {
+            let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut raw = String::new();
+            json_str(&mut raw, &cur);
+            push_kv(&mut strs, &self.lists.strings[i], &raw);
+        }
+        [
+            "{\"t\":\"full\",\"keys\":[",
+            keys.as_str(),
+            "],\"vars\":{",
+            vars.as_str(),
+            "},\"sys\":{",
+            sys.as_str(),
+            "},\"str\":{",
+            strs.as_str(),
+            "}}",
+        ]
+        .concat()
+    }
+}
+
+/// Starts a thread and remembers its handle so PluginFinalize can join it.
+pub(crate) fn spawn(state: &'static State, name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Ok(handle) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        if let Ok(mut list) = state.threads.lock() {
+            list.retain(|h| !h.is_finished());
+            list.push(handle);
+        }
+    }
+}
+
+/// One-off log line from any thread (used for rare server events).
+pub(crate) fn log_line(dir: &Path, msg: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join(LOG_NAME)) {
+        let _ = writeln!(f, "[server  ] {msg}");
+    }
 }
 
 // -------------------------------------------------------------- locating the DLL
@@ -138,7 +253,7 @@ fn dll_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-// ------------------------------------------------------------------ logger thread
+// ------------------------------------------------------------------ worker thread
 
 /// Splits a command file into trigger indexes (case-insensitive) and unknown words.
 fn parse_keys(text: &str, triggers: &[String]) -> (Vec<usize>, Vec<String>) {
@@ -156,7 +271,8 @@ fn parse_keys(text: &str, triggers: &[String]) -> (Vec<usize>, Vec<String>) {
     (found, unknown)
 }
 
-fn logger_loop(state: &'static State) {
+/// Not OMSI's thread: watches the shared values, logs and broadcasts changes, runs key presses.
+fn worker_loop(state: &'static State) {
     let started = Instant::now();
     let Ok(mut file) = OpenOptions::new()
         .create(true)
@@ -179,49 +295,79 @@ fn logger_loop(state: &'static State) {
     let mut last_sys = vec![f32::NAN; state.sysvars.len()];
     let mut last_str: Vec<String> = vec![String::new(); state.strings.len()];
     let mut str_seen = vec![false; state.strings.len()];
-    let mut queue: VecDeque<usize> = VecDeque::new();
     let mut tick: u64 = 0;
 
-    // One tick = 50 ms. Logging and the command file every 250 ms, one key press every 150 ms.
+    // One tick = 50 ms (20 updates per second to phones).
+    // The command file is read every 250 ms, one queued key is pressed every 150 ms.
     while !state.stop.load(Ordering::Relaxed) {
         let t = started.elapsed().as_secs_f32();
+        let (mut dv, mut ds, mut dstr) = (String::new(), String::new(), String::new());
+
+        for (i, a) in state.vars.iter().enumerate() {
+            let bits = a.load(Ordering::Relaxed);
+            if bits != last_vars[i] {
+                last_vars[i] = bits;
+                let v = f32::from_bits(bits);
+                let _ = writeln!(file, "[{t:8.2}] var    {} = {v}", state.lists.vars[i]);
+                if v.is_finite() {
+                    push_kv(&mut dv, &state.lists.vars[i], &format!("{v}"));
+                }
+            }
+        }
+        // System variables like Time change every frame: only report changes of 1.0 or more.
+        for (i, a) in state.sysvars.iter().enumerate() {
+            let cur = f32::from_bits(a.load(Ordering::Relaxed));
+            if cur.is_nan() {
+                continue;
+            }
+            if last_sys[i].is_nan() || (cur - last_sys[i]).abs() >= 1.0 {
+                last_sys[i] = cur;
+                let _ = writeln!(file, "[{t:8.2}] sysvar {} = {cur}", state.lists.sysvars[i]);
+                if cur.is_finite() {
+                    push_kv(&mut ds, &state.lists.sysvars[i], &format!("{cur}"));
+                }
+            }
+        }
+        for (i, m) in state.strings.iter().enumerate() {
+            // A blocking lock is fine here: this is not OMSI's thread.
+            let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
+            if !cur.is_empty() {
+                str_seen[i] = true;
+            }
+            if cur != last_str[i] {
+                let _ = writeln!(file, "[{t:8.2}] string {} = {cur:?}", state.lists.strings[i]);
+                let mut raw = String::new();
+                json_str(&mut raw, &cur);
+                push_kv(&mut dstr, &state.lists.strings[i], &raw);
+                last_str[i] = cur;
+            }
+        }
+        if !(dv.is_empty() && ds.is_empty() && dstr.is_empty()) {
+            let msg = [
+                "{\"t\":\"d\",\"vars\":{",
+                dv.as_str(),
+                "},\"sys\":{",
+                ds.as_str(),
+                "},\"str\":{",
+                dstr.as_str(),
+                "}}",
+            ]
+            .concat();
+            state.broadcast(&msg);
+        }
 
         if tick % 5 == 0 {
-            for (i, a) in state.vars.iter().enumerate() {
-                let bits = a.load(Ordering::Relaxed);
-                if bits != last_vars[i] {
-                    last_vars[i] = bits;
-                    let _ = writeln!(file, "[{t:8.2}] var    {} = {}", state.lists.vars[i], f32::from_bits(bits));
-                }
-            }
-            // System variables like Time change every frame: log only changes of 1.0 or more.
-            for (i, a) in state.sysvars.iter().enumerate() {
-                let cur = f32::from_bits(a.load(Ordering::Relaxed));
-                if cur.is_nan() {
-                    continue;
-                }
-                if last_sys[i].is_nan() || (cur - last_sys[i]).abs() >= 1.0 {
-                    last_sys[i] = cur;
-                    let _ = writeln!(file, "[{t:8.2}] sysvar {} = {cur}", state.lists.sysvars[i]);
-                }
-            }
-            for (i, m) in state.strings.iter().enumerate() {
-                // A blocking lock is fine here: this is not OMSI's thread.
-                let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
-                if !cur.is_empty() {
-                    str_seen[i] = true;
-                }
-                if cur != last_str[i] {
-                    let _ = writeln!(file, "[{t:8.2}] string {} = {cur:?}", state.lists.strings[i]);
-                    last_str[i] = cur;
-                }
-            }
-
             // Test channel: trigger names written to the .cmd file are queued, then the file is removed.
             if let Ok(text) = std::fs::read_to_string(&cmd_path) {
                 let _ = std::fs::remove_file(&cmd_path);
                 let (keys, unknown) = parse_keys(&text, &state.lists.triggers);
-                queue.extend(keys);
+                if let Ok(mut q) = state.keyq.lock() {
+                    for i in keys {
+                        if q.len() < 64 {
+                            q.push_back(i);
+                        }
+                    }
+                }
                 for word in unknown {
                     let _ = writeln!(file, "[{t:8.2}] key    unknown trigger {word:?} (not in [triggers])");
                 }
@@ -230,7 +376,8 @@ fn logger_loop(state: &'static State) {
         }
 
         if tick % 3 == 0 {
-            if let Some(i) = queue.pop_front() {
+            let next = state.keyq.lock().ok().and_then(|mut q| q.pop_front());
+            if let Some(i) = next {
                 state.press[i].store(PRESS_FRAMES, Ordering::Relaxed);
                 let _ = writeln!(file, "[{t:8.2}] key    press {}", state.lists.triggers[i]);
             }
@@ -277,32 +424,34 @@ pub extern "system" fn PluginStart(_owner: *mut c_void) {
         sysvars: new_floats(lists.sysvars.len()),
         strings: (0..lists.strings.len()).map(|_| Mutex::new(String::new())).collect(),
         press: (0..lists.triggers.len()).map(|_| AtomicU8::new(0)).collect(),
-        lists,
+        keyq: Mutex::new(VecDeque::new()),
+        subs: Mutex::new(Vec::new()),
+        threads: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
-        thread: Mutex::new(None),
         dir,
+        lists,
     };
     if STATE.set(state).is_err() {
         return;
     }
     let state: &'static State = STATE.get().unwrap();
-    if let Ok(handle) = std::thread::Builder::new()
-        .name("ibis-mirror-log".into())
-        .spawn(move || logger_loop(state))
-    {
-        if let Ok(mut slot) = state.thread.lock() {
-            *slot = Some(handle);
-        }
-    }
+    spawn(state, "ibis-mirror-worker", move || worker_loop(state));
+    server::start(state);
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn PluginFinalize() {
     if let Some(state) = STATE.get() {
         state.stop.store(true, Ordering::Relaxed);
-        let handle = state.thread.lock().ok().and_then(|mut s| s.take());
-        if let Some(h) = handle {
-            let _ = h.join();
+        // Join every thread we started: none may still run when OMSI unloads this DLL.
+        loop {
+            let next = state.threads.lock().ok().and_then(|mut t| t.pop());
+            match next {
+                Some(h) => {
+                    let _ = h.join();
+                }
+                None => break,
+            }
         }
     }
 }
@@ -424,5 +573,20 @@ mod tests {
         let (keys, unknown) = parse_keys("ibis_7, IBIS_0\nIBIS_eingabe nope", &names);
         assert_eq!(keys, [1, 0, 2]);
         assert_eq!(unknown, ["nope"]);
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        let mut o = String::new();
+        json_str(&mut o, "a\"b\\c\nd");
+        assert_eq!(o, "\"a\\\"b\\\\c\\u000ad\"");
+    }
+
+    #[test]
+    fn kv_pairs_get_commas() {
+        let mut o = String::new();
+        push_kv(&mut o, "a", "1");
+        push_kv(&mut o, "b", "\"x\"");
+        assert_eq!(o, "\"a\":1,\"b\":\"x\"");
     }
 }

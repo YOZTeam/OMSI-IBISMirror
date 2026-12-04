@@ -3,9 +3,14 @@
 Mirror the IBIS of an OMSI 2 bus to a phone: the classic MAN IBIS and custom units
 (INEO, Almex, ...), driven by per-unit profiles. GPL-3.0-or-later.
 
-**Status: milestone 1.5.** Milestone 1 ran in OMSI on the MAN NL/NG. The plugin logs the
-variables listed in its `.opl` to `omsi_ibis_mirror.log` next to the DLL and can press
-IBIS keys from a test file (below). No network yet.
+**Status: milestone 2 (not yet tested in OMSI).** Milestone 1 ran in OMSI on the MAN NL/NG. The plugin
+mirrors the variables listed in its `.opl` to phones through a built-in web server, and presses IBIS keys
+sent from the phone's keypad. It also still logs everything to `omsi_ibis_mirror.log` next to the DLL.
+
+## Use it on a phone
+Start OMSI with the plugin installed. The log gets a line `open http://<PC-IP>:8765/ on your phone`.
+Open that address on a phone on the same Wi-Fi. Allow OMSI through the Windows firewall (private network)
+when Windows asks. Anyone on your network can open the page and press IBIS keys, so use a trusted network.
 
 ## Build with GitHub Actions
 Push to `main`: the **build** workflow tests, builds the 32-bit DLL, fails if the exports are decorated, and uploads `omsi-ibis-mirror-x86` as a downloadable artifact. Push a tag like `v0.1.0` to also get a GitHub release zip. The artifact's `plugins/` folder goes straight into `OMSI 2\`.
