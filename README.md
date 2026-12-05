@@ -3,14 +3,36 @@
 Mirror the IBIS of an OMSI 2 bus to a phone: the classic MAN IBIS and custom units
 (INEO, Almex, ...), driven by per-unit profiles. GPL-3.0-or-later.
 
-**Status: milestone 2 (not yet tested in OMSI).** Milestone 1 ran in OMSI on the MAN NL/NG. The plugin
+**Status: milestone 2 works in OMSI on the MAN NL/NG. Phase A (polish) is written but not yet built or tested.** Milestone 1 ran in OMSI on the MAN NL/NG. The plugin
 mirrors the variables listed in its `.opl` to phones through a built-in web server, and presses IBIS keys
 sent from the phone's keypad. It also still logs everything to `omsi_ibis_mirror.log` next to the DLL.
 
 ## Use it on a phone
-Start OMSI with the plugin installed. The log gets a line `open http://<PC-IP>:8765/ on your phone`.
-Open that address on a phone on the same Wi-Fi. Allow OMSI through the Windows firewall (private network)
-when Windows asks. Anyone on your network can open the page and press IBIS keys, so use a trusted network.
+Start OMSI with the plugin installed, then open `http://localhost:8765/connect` on the PC. It shows the address
+to open on the phone, with a copy button. The same address is written to the log. The phone and the PC must be
+on the same Wi-Fi. Allow OMSI through the Windows firewall (private network) when Windows asks.
+
+## Settings (optional)
+Copy `omsi_ibis_mirror.ini` next to the DLL and restart OMSI after changing it.
+- `port`: the page's port (default 8765).
+- `pin`: letters and digits. Phones open the page once with `?pin=YOURPIN` and the browser remembers it.
+  It keeps casual visitors out; it is not strong security.
+- `lan_only`: `true` (default) accepts only this PC and private networks. Set `false` for a VPN such as Tailscale.
+
+## Develop without OMSI: the replay simulator
+CI builds `simulator.exe` (artifact `ibis-simulator-x64`). It replays a log written by the plugin through the
+real server, so you can work on the phone page or a profile without starting the game:
+```
+simulator omsi_ibis_mirror.log --loop --speed 2
+```
+It uses `omsi_ibis_mirror.opl` next to the log (or `plugin/omsi_ibis_mirror.opl`). Keys pressed on the phone
+are printed in the console. The simulator does not emulate the bus: pressing keys changes nothing on screen.
+
+## Checks to run in OMSI (Phase A)
+1. Frame rate with and without the plugin (same bus, same place).
+2. Switch to another bus and back: does the display keep working?
+3. Two phones at once; lock and unlock a phone; restart OMSI with the phone page open.
+4. Drive a timetabled route and note what the delay strings show (`IBIS_Delay_min`, `_sec`, `_state`).
 
 ## Build with GitHub Actions
 Push to `main`: the **build** workflow tests, builds the 32-bit DLL, fails if the exports are decorated, and uploads `omsi-ibis-mirror-x86` as a downloadable artifact. Push a tag like `v0.1.0` to also get a GitHub release zip. The artifact's `plugins/` folder goes straight into `OMSI 2\`.
@@ -18,7 +40,7 @@ Push to `main`: the **build** workflow tests, builds the 32-bit DLL, fails if th
 ## Build locally (Windows)
 ```
 rustup target add i686-pc-windows-msvc
-cargo build --release          # .cargo/config.toml selects the 32-bit target
+cargo build --release --lib    # .cargo/config.toml selects the 32-bit target
 dumpbin /exports target\i686-pc-windows-msvc\release\omsi_ibis_mirror.dll
 ```
 `dumpbin` must list the six names *undecorated* (`PluginStart`, not `_PluginStart@4`).

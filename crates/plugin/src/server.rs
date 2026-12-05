@@ -4,14 +4,35 @@
 
 use crate::State;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
-pub(crate) const PORT: u16 = 8765;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Page for the PC itself (never served to phones, it shows the PIN).
+const CONNECT_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>IBIS mirror: connect a phone</title>
+<style>
+body{font:16px/1.5 system-ui,sans-serif;background:#cfc9b8;color:#2b2b27;margin:0;padding:32px;display:flex;justify-content:center}
+main{max-width:34rem}h1{font-size:1.4rem;margin:0 0 .6rem}
+.url{display:block;font:600 1.5rem/1.3 ui-monospace,Consolas,monospace;background:#c9d18c;color:#1f2a12;padding:14px 16px;border-radius:6px;margin:14px 0;word-break:break-all;text-decoration:none}
+button{font:inherit;padding:9px 16px;border:0;border-radius:6px;background:#2e3132;color:#ece7d8;cursor:pointer}
+button:focus-visible,a:focus-visible{outline:3px solid #1f5f9a;outline-offset:2px}
+p{margin:.5rem 0}small{color:#5b584c}
+</style></head><body><main>
+<h1>Open this address on your phone</h1>
+<a class="url" id="u" href="__URL__">__URL__</a>
+<button id="c" type="button">Copy address</button>
+<p>Phones connected now: __COUNT__</p>
+<p><small>The phone and this PC must be on the same Wi-Fi. If Windows asked about the firewall, allow private networks.
+If the address does not load, check this PC's address with <code>ipconfig</code> and use that instead.</small></p>
+<p><a href="/">Open the IBIS page on this PC</a></p>
+</main><script>
+document.getElementById("c").onclick=async function(){try{await navigator.clipboard.writeText("__URL__");this.textContent="Copied"}catch{this.textContent="Copy failed: select the address and copy it"}};
+</script></body></html>"#;
 
 pub(crate) fn start(state: &'static State) {
     crate::spawn(state, "ibis-mirror-http", move || accept_loop(state));
@@ -19,29 +40,50 @@ pub(crate) fn start(state: &'static State) {
 
 /// The PC's address on the local network. Connecting a UDP socket sends nothing;
 /// it only makes the OS pick the outgoing interface.
-fn lan_ip() -> Option<String> {
+pub(crate) fn lan_ip() -> Option<String> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("8.8.8.8:80").ok()?;
     Some(s.local_addr().ok()?.ip().to_string())
 }
 
+/// Loopback, private and link-local addresses: this PC and the home network.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn accept_loop(state: &'static State) {
-    let listener = match TcpListener::bind(("0.0.0.0", PORT)) {
+    let port = state.settings.port;
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(l) => l,
         Err(e) => {
-            crate::log_line(&state.dir, &format!("cannot listen on port {PORT}: {e}"));
+            crate::log_line(
+                &state.dir,
+                &format!("cannot listen on port {port}: {e}. Change `port=` in omsi_ibis_mirror.ini."),
+            );
             return;
         }
     };
     let _ = listener.set_nonblocking(true);
     let ip = lan_ip().unwrap_or_else(|| "<PC-IP>".into());
-    crate::log_line(&state.dir, &format!("open http://{ip}:{PORT}/ on your phone (same Wi-Fi)"));
+    let pin = if state.settings.pin.is_empty() { String::new() } else { format!("?pin={}", state.settings.pin) };
+    crate::log_line(&state.dir, &format!("phone address: http://{ip}:{port}/{pin}"));
+    crate::log_line(&state.dir, &format!("on this PC, open http://localhost:{port}/connect for the address and a copy button"));
 
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
+                if state.settings.lan_only && !is_local(peer.ip()) {
+                    continue; // dropped: not on the local network
+                }
                 let _ = stream.set_nonblocking(false);
-                crate::spawn(state, "ibis-mirror-conn", move || handle(stream, state));
+                let peer_ip = peer.ip();
+                crate::spawn(state, "ibis-mirror-conn", move || handle(stream, peer_ip, state));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -89,7 +131,15 @@ fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &str) {
     let _ = stream.write_all(body.as_bytes());
 }
 
-fn handle(mut stream: TcpStream, state: &'static State) {
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+fn handle(mut stream: TcpStream, peer: IpAddr, state: &'static State) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_nodelay(true);
@@ -97,13 +147,18 @@ fn handle(mut stream: TcpStream, state: &'static State) {
 
     let mut parts = head.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method != "GET" {
         return respond(&mut stream, "405 Method Not Allowed", "text/plain", "GET only");
     }
 
     match path {
         "/ws" => {
+            let pin = &state.settings.pin;
+            if !pin.is_empty() && query_param(query, "pin") != Some(pin.as_str()) {
+                return respond(&mut stream, "403 Forbidden", "text/plain", "Wrong or missing PIN");
+            }
             let Some(key) = header(&head, "Sec-WebSocket-Key") else {
                 return respond(&mut stream, "400 Bad Request", "text/plain", "WebSocket key missing");
             };
@@ -114,6 +169,19 @@ fn handle(mut stream: TcpStream, state: &'static State) {
             if stream.write_all(reply.as_bytes()).is_ok() {
                 ws_session(stream, state);
             }
+        }
+        "/connect" => {
+            if !peer.is_loopback() {
+                return respond(&mut stream, "403 Forbidden", "text/plain", "Open this page on the PC that runs OMSI");
+            }
+            let port = state.settings.port;
+            let ip = lan_ip().unwrap_or_else(|| "PC-IP".into());
+            let pin = if state.settings.pin.is_empty() { String::new() } else { format!("?pin={}", state.settings.pin) };
+            let count = state.subs.lock().map(|s| s.len()).unwrap_or(0);
+            let body = CONNECT_HTML
+                .replace("__URL__", &format!("http://{ip}:{port}/{pin}"))
+                .replace("__COUNT__", &count.to_string());
+            respond(&mut stream, "200 OK", "text/html; charset=utf-8", &body);
         }
         "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML),
         _ => respond(&mut stream, "404 Not Found", "text/plain", "Not found"),
@@ -332,5 +400,23 @@ mod tests {
         let head = "GET /ws HTTP/1.1\r\nHost: x\r\nsec-websocket-key: abc==\r\n\r\n";
         assert_eq!(header(head, "Sec-WebSocket-Key"), Some("abc=="));
         assert_eq!(header(head, "Origin"), None);
+    }
+
+    #[test]
+    fn local_network_check() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for ok in ["127.0.0.1", "192.168.1.20", "10.0.0.5", "172.16.3.4", "169.254.1.1", "::1", "fd00::1", "fe80::1"] {
+            assert!(is_local(ip(ok)), "{ok} should count as local");
+        }
+        for bad in ["8.8.8.8", "100.64.0.1", "2001:db8::1"] {
+            assert!(!is_local(ip(bad)), "{bad} should not count as local");
+        }
+    }
+
+    #[test]
+    fn query_parameters_are_found_by_name() {
+        assert_eq!(query_param("pin=ab12&x=1", "pin"), Some("ab12"));
+        assert_eq!(query_param("x=1&pin=ab12", "pin"), Some("ab12"));
+        assert_eq!(query_param("", "pin"), None);
     }
 }

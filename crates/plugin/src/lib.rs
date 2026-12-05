@@ -29,6 +29,7 @@ const OPL_NAME: &str = "omsi_ibis_mirror.opl";
 const LOG_NAME: &str = "omsi_ibis_mirror.log";
 /// Test channel for milestone 1.5: write trigger names into this file to "press" them.
 const CMD_NAME: &str = "omsi_ibis_mirror.cmd";
+const INI_NAME: &str = "omsi_ibis_mirror.ini";
 /// How many frames a pressed key stays active (rising edge on the first, release after the last).
 const PRESS_FRAMES: u8 = 3;
 /// Longest string we keep per string variable (characters).
@@ -82,6 +83,49 @@ fn parse_opl(text: &str) -> Lists {
     lists
 }
 
+// ---------------------------------------------------------------- settings (.ini)
+
+/// Optional `omsi_ibis_mirror.ini` next to the DLL. Missing file or bad lines fall back to defaults.
+#[derive(Clone, Debug)]
+pub(crate) struct Settings {
+    pub port: u16,
+    /// Empty means no PIN. Letters and digits only, up to 16 characters.
+    pub pin: String,
+    /// Only accept connections from the local network (private ranges and this PC).
+    pub lan_only: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { port: 8765, pin: String::new(), lan_only: true }
+    }
+}
+
+fn parse_settings(text: &str) -> Settings {
+    let mut s = Settings::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "port" => {
+                if let Ok(p) = value.parse::<u16>() {
+                    if p >= 1024 {
+                        s.port = p;
+                    }
+                }
+            }
+            "pin" => s.pin = value.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect(),
+            "lan_only" => s.lan_only = !matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"),
+            _ => {}
+        }
+    }
+    s
+}
+
 // ----------------------------------------------------------------- shared state
 
 pub(crate) struct State {
@@ -101,6 +145,7 @@ pub(crate) struct State {
     pub threads: Mutex<Vec<JoinHandle<()>>>,
     pub stop: AtomicBool,
     pub dir: PathBuf,
+    pub settings: Settings,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -411,14 +456,21 @@ fn worker_loop(state: &'static State) {
 /// `owner` is a Delphi TComponent in real OMSI and nil under openOMSI. We never touch it.
 #[unsafe(no_mangle)]
 pub extern "system" fn PluginStart(_owner: *mut c_void) {
-    if STATE.get().is_some() {
-        return;
-    }
     let dir = dll_dir();
     let lists = std::fs::read_to_string(dir.join(OPL_NAME))
         .map(|t| parse_opl(&t))
         .unwrap_or_default();
+    let settings = std::fs::read_to_string(dir.join(INI_NAME))
+        .map(|t| parse_settings(&t))
+        .unwrap_or_default();
+    let _ = init(dir, lists, settings);
+}
 
+/// Builds the shared state and starts the worker and server threads. Used by the plugin and the simulator.
+fn init(dir: PathBuf, lists: Lists, settings: Settings) -> Option<&'static State> {
+    if STATE.get().is_some() {
+        return None;
+    }
     let state = State {
         vars: new_floats(lists.vars.len()),
         sysvars: new_floats(lists.sysvars.len()),
@@ -429,14 +481,14 @@ pub extern "system" fn PluginStart(_owner: *mut c_void) {
         threads: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
         dir,
+        settings,
         lists,
     };
-    if STATE.set(state).is_err() {
-        return;
-    }
-    let state: &'static State = STATE.get().unwrap();
+    STATE.set(state).ok()?;
+    let state: &'static State = STATE.get()?;
     spawn(state, "ibis-mirror-worker", move || worker_loop(state));
     server::start(state);
+    Some(state)
 }
 
 #[unsafe(no_mangle)]
@@ -543,6 +595,157 @@ pub unsafe extern "system" fn AccessTrigger(index: u16, active: *mut bool) {
     unsafe { *active = on };
 }
 
+// ------------------------------------------------------------------ replay (simulator)
+
+enum Kind {
+    Var,
+    Sys,
+    Str,
+}
+
+struct Event {
+    t: f32,
+    kind: Kind,
+    name: String,
+    num: f32,
+    text: String,
+}
+
+/// Undoes Rust's `{:?}` string escaping, which is how the log writes string values.
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('u') => {
+                if it.next() == Some('{') {
+                    let mut hex = String::new();
+                    for h in it.by_ref() {
+                        if h == '}' {
+                            break;
+                        }
+                        hex.push(h);
+                    }
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+            }
+            Some(other) => out.push(other), // covers \\ \" \'
+            None => {}
+        }
+    }
+    out
+}
+
+/// Reads the change lines of a session log. Everything else (key presses, headers) is skipped.
+fn parse_log(log: &str) -> Vec<Event> {
+    let mut out = Vec::new();
+    for line in log.lines() {
+        let Some(rest) = line.strip_prefix('[') else { continue };
+        let Some((time, rest)) = rest.split_once(']') else { continue };
+        let Ok(t) = time.trim().parse::<f32>() else { continue };
+        let Some((kind, rest)) = rest.trim_start().split_once(char::is_whitespace) else { continue };
+        let Some((name, value)) = rest.trim_start().split_once(" = ") else { continue };
+        let value = value.trim_end();
+        let ev = match kind {
+            "var" | "sysvar" => {
+                let Ok(num) = value.parse::<f32>() else { continue };
+                let kind = if kind == "var" { Kind::Var } else { Kind::Sys };
+                Event { t, kind, name: name.to_string(), num, text: String::new() }
+            }
+            "string" => {
+                let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else { continue };
+                Event { t, kind: Kind::Str, name: name.to_string(), num: 0.0, text: unescape(inner) }
+            }
+            _ => continue,
+        };
+        out.push(ev);
+    }
+    out
+}
+
+fn apply(state: &State, ev: &Event) {
+    match ev.kind {
+        Kind::Var => {
+            if let Some(i) = state.lists.vars.iter().position(|n| *n == ev.name) {
+                state.vars[i].store(ev.num.to_bits(), Ordering::Relaxed);
+            }
+        }
+        Kind::Sys => {
+            if let Some(i) = state.lists.sysvars.iter().position(|n| *n == ev.name) {
+                state.sysvars[i].store(ev.num.to_bits(), Ordering::Relaxed);
+            }
+        }
+        Kind::Str => {
+            if let Some(i) = state.lists.strings.iter().position(|n| *n == ev.name) {
+                if let Ok(mut g) = state.strings[i].lock() {
+                    *g = ev.text.clone();
+                }
+            }
+        }
+    }
+}
+
+/// In OMSI, AccessTrigger consumes key presses. The simulator just reports them.
+fn drain_presses(state: &State) {
+    for (i, p) in state.press.iter().enumerate() {
+        if p.swap(0, Ordering::Relaxed) > 0 {
+            println!("key pressed on the phone: {}", state.lists.triggers[i]);
+        }
+    }
+}
+
+/// Replays a session log through the real worker and web server, without OMSI.
+/// Used by the `simulator` binary; blocks until the process is stopped.
+#[doc(hidden)]
+pub fn simulate(opl: &str, log: &str, speed: f32, looping: bool, ini: &str) {
+    let dir = std::env::temp_dir().join("omsi-ibis-mirror-sim");
+    let _ = std::fs::create_dir_all(&dir);
+    let settings = parse_settings(ini);
+    let port = settings.port;
+    let Some(state) = init(dir, parse_opl(opl), settings) else {
+        eprintln!("Could not start (already running?)");
+        return;
+    };
+    let events = parse_log(log);
+    let speed = speed.max(0.01);
+    println!("Replaying {} events at x{speed}{}.", events.len(), if looping { ", looping" } else { "" });
+    println!("Open http://localhost:{port}/ on this PC, or http://{}:{port}/ on a phone.", server::lan_ip().unwrap_or_else(|| "<PC-IP>".into()));
+
+    loop {
+        let t0 = Instant::now();
+        for ev in &events {
+            let due = Duration::from_secs_f32(ev.t / speed);
+            while t0.elapsed() < due {
+                drain_presses(state);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            apply(state, ev);
+        }
+        if !looping {
+            break;
+        }
+        for _ in 0..100 {
+            drain_presses(state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    println!("Replay finished. The last state stays on screen. Press Ctrl+C to quit.");
+    loop {
+        drain_presses(state);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // ------------------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -588,5 +791,36 @@ mod tests {
         push_kv(&mut o, "a", "1");
         push_kv(&mut o, "b", "\"x\"");
         assert_eq!(o, "\"a\":1,\"b\":\"x\"");
+    }
+
+    #[test]
+    fn settings_defaults_and_overrides() {
+        let d = parse_settings("");
+        assert_eq!((d.port, d.pin.as_str(), d.lan_only), (8765, "", true));
+        let s = parse_settings("# comment\nPort = 9000\npin = ab-12 !\nlan_only = false\nnonsense\n");
+        assert_eq!((s.port, s.pin.as_str(), s.lan_only), (9000, "ab12", false));
+        // ports below 1024 and unparsable ports are ignored
+        assert_eq!(parse_settings("port=80").port, 8765);
+        assert_eq!(parse_settings("port=abc").port, 8765);
+    }
+
+    #[test]
+    fn log_lines_are_parsed_for_replay() {
+        let log = "--- session start: 1 vars\n\
+                   [    0.31] var    IBIS_mode = 0\n\
+                   [    1.50] sysvar Time = 43800.15\n\
+                   [    2.00] string IBIS = \"E.-Dorf \\\"Test\\\" @076\"\n\
+                   [    2.10] key    press IBIS_7\n\
+                   [server  ] phone connected\n";
+        let ev = parse_log(log);
+        assert_eq!(ev.len(), 3);
+        assert_eq!((ev[0].name.as_str(), ev[0].num), ("IBIS_mode", 0.0));
+        assert_eq!(ev[1].t, 1.5);
+        assert_eq!(ev[2].text, "E.-Dorf \"Test\" @076");
+    }
+
+    #[test]
+    fn unescape_handles_unicode_and_quotes() {
+        assert_eq!(unescape("a\\u{e9}b\\n"), "a\u{e9}b\n");
     }
 }

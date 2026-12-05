@@ -50,28 +50,9 @@
     border-radius: 6px;
     box-shadow: inset 0 2px 5px rgba(0,0,0,.5), 0 1px 0 rgba(255,255,255,.55);
   }
-  #lcd {
-    container-type: inline-size;
-    background: var(--lcd);
-    border-radius: 3px;
-    padding: 3.2cqw 2.4cqw;
-    box-shadow: inset 0 0 14px rgba(31,42,18,.28);
-    display: flex; flex-direction: column; gap: 5px;
-    --cols: 20;
-  }
-  .row { display: grid; grid-template-columns: repeat(var(--cols), 1fr); gap: 2px; }
-  .cell {
-    aspect-ratio: 5 / 8;
-    background: var(--lcd-cell);
-    color: var(--lcd-ink);
-    font-family: var(--lcd-font);
-    font-weight: 700;
-    font-size: calc(94cqw / var(--cols) * 1.05);
-    line-height: 1;
-    display: grid; place-items: center;
-    white-space: pre;
-  }
-  #lcd.off .cell { color: transparent; }
+  #lcdwrap { position: relative; border-radius: 3px; overflow: hidden; background: var(--lcd); }
+  #lcdwrap::after { content: ""; position: absolute; inset: 0; pointer-events: none; box-shadow: inset 0 0 14px rgba(31, 42, 18, .3); }
+  #lcd { display: block; width: 100%; }
 
   .info { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: .86rem; color: #4a483d; }
   .info div { background: rgba(255,255,255,.28); border-radius: 5px; padding: 7px 10px; min-height: 2.6em; }
@@ -108,7 +89,7 @@
     <span id="conn">Connecting</span>
   </header>
 
-  <div class="window"><div id="lcd" class="off" role="img" aria-label="IBIS display"></div></div>
+  <div class="window"><div id="lcdwrap"><canvas id="lcd" role="img" aria-label="IBIS display, off"></canvas></div></div>
 
   <div class="info">
     <div><small>Mode</small><b id="mode">-</b></div>
@@ -133,9 +114,14 @@
   const MODES = { 0: "Idle", 1: "Line/Course", 2: "Route", 3: "Destination", 4: "Route error", 6: "Destination error", 8: "Destination shown" };
 
   const $ = (id) => document.getElementById(id);
-  const lcd = $("lcd"), pad = $("pad");
+  const lcd = $("lcd"), wrap = $("lcdwrap"), pad = $("pad");
   const state = { vars: {}, sys: {}, str: {}, keys: [] };
-  let ws = null, retry = 0, rows = [];
+  let ws = null, retry = 0, fails = 0, everConnected = false;
+  let lastLines = ["", ""], lastDrawKey = "";
+
+  // The PIN comes from ?pin=... once; the browser remembers it afterwards.
+  let pin = new URLSearchParams(location.search).get("pin");
+  try { if (pin) localStorage.setItem("ibis-pin", pin); else pin = localStorage.getItem("ibis-pin"); } catch {}
 
   // ---- keypad
   const buttons = {};
@@ -164,34 +150,105 @@
     if (ws && ws.readyState === 1) ws.send("key " + trigger);
   }
 
-  // ---- display
-  function ensureRows(cols) {
-    if (rows.length && rows[0].length === cols) return;
-    lcd.style.setProperty("--cols", cols);
-    lcd.textContent = "";
-    rows = [0, 1].map(() => {
-      const row = document.createElement("div");
-      row.className = "row";
-      const cells = Array.from({ length: cols }, () => {
-        const c = document.createElement("span");
-        c.className = "cell";
-        row.appendChild(c);
-        return c;
-      });
-      lcd.appendChild(row);
-      return cells;
-    });
+  // ---- display: a 5x7 dot matrix, like the real unit
+  /*FONT*/
+// Classic 5x7 dot-matrix glyphs for ASCII 32..126: five columns per glyph, bit 0 is the top dot.
+const GLYPHS = [
+[0x00,0x00,0x00,0x00,0x00],[0x00,0x00,0x5f,0x00,0x00],[0x00,0x07,0x00,0x07,0x00],[0x14,0x7f,0x14,0x7f,0x14],
+[0x24,0x2a,0x7f,0x2a,0x12],[0x23,0x13,0x08,0x64,0x62],[0x36,0x49,0x55,0x22,0x50],[0x00,0x05,0x03,0x00,0x00],
+[0x00,0x1c,0x22,0x41,0x00],[0x00,0x41,0x22,0x1c,0x00],[0x14,0x08,0x3e,0x08,0x14],[0x08,0x08,0x3e,0x08,0x08],
+[0x00,0x50,0x30,0x00,0x00],[0x08,0x08,0x08,0x08,0x08],[0x00,0x60,0x60,0x00,0x00],[0x20,0x10,0x08,0x04,0x02],
+[0x3e,0x51,0x49,0x45,0x3e],[0x00,0x42,0x7f,0x40,0x00],[0x42,0x61,0x51,0x49,0x46],[0x21,0x41,0x45,0x4b,0x31],
+[0x18,0x14,0x12,0x7f,0x10],[0x27,0x45,0x45,0x45,0x39],[0x3c,0x4a,0x49,0x49,0x30],[0x01,0x71,0x09,0x05,0x03],
+[0x36,0x49,0x49,0x49,0x36],[0x06,0x49,0x49,0x29,0x1e],[0x00,0x36,0x36,0x00,0x00],[0x00,0x56,0x36,0x00,0x00],
+[0x08,0x14,0x22,0x41,0x00],[0x14,0x14,0x14,0x14,0x14],[0x00,0x41,0x22,0x14,0x08],[0x02,0x01,0x51,0x09,0x06],
+[0x32,0x49,0x79,0x41,0x3e],[0x7e,0x11,0x11,0x11,0x7e],[0x7f,0x49,0x49,0x49,0x36],[0x3e,0x41,0x41,0x41,0x22],
+[0x7f,0x41,0x41,0x22,0x1c],[0x7f,0x49,0x49,0x49,0x41],[0x7f,0x09,0x09,0x09,0x01],[0x3e,0x41,0x49,0x49,0x7a],
+[0x7f,0x08,0x08,0x08,0x7f],[0x00,0x41,0x7f,0x41,0x00],[0x20,0x40,0x41,0x3f,0x01],[0x7f,0x08,0x14,0x22,0x41],
+[0x7f,0x40,0x40,0x40,0x40],[0x7f,0x02,0x0c,0x02,0x7f],[0x7f,0x04,0x08,0x10,0x7f],[0x3e,0x41,0x41,0x41,0x3e],
+[0x7f,0x09,0x09,0x09,0x06],[0x3e,0x41,0x51,0x21,0x5e],[0x7f,0x09,0x19,0x29,0x46],[0x46,0x49,0x49,0x49,0x31],
+[0x01,0x01,0x7f,0x01,0x01],[0x3f,0x40,0x40,0x40,0x3f],[0x1f,0x20,0x40,0x20,0x1f],[0x3f,0x40,0x38,0x40,0x3f],
+[0x63,0x14,0x08,0x14,0x63],[0x07,0x08,0x70,0x08,0x07],[0x61,0x51,0x49,0x45,0x43],[0x00,0x7f,0x41,0x41,0x00],
+[0x02,0x04,0x08,0x10,0x20],[0x00,0x41,0x41,0x7f,0x00],[0x04,0x02,0x01,0x02,0x04],[0x40,0x40,0x40,0x40,0x40],
+[0x00,0x01,0x02,0x04,0x00],[0x20,0x54,0x54,0x54,0x78],[0x7f,0x48,0x44,0x44,0x38],[0x38,0x44,0x44,0x44,0x20],
+[0x38,0x44,0x44,0x48,0x7f],[0x38,0x54,0x54,0x54,0x18],[0x08,0x7e,0x09,0x01,0x02],[0x0c,0x52,0x52,0x52,0x3e],
+[0x7f,0x08,0x04,0x04,0x78],[0x00,0x44,0x7d,0x40,0x00],[0x20,0x40,0x44,0x3d,0x00],[0x7f,0x10,0x28,0x44,0x00],
+[0x00,0x41,0x7f,0x40,0x00],[0x7c,0x04,0x18,0x04,0x78],[0x7c,0x08,0x04,0x04,0x78],[0x38,0x44,0x44,0x44,0x38],
+[0x7c,0x14,0x14,0x14,0x08],[0x08,0x14,0x14,0x18,0x7c],[0x7c,0x08,0x04,0x04,0x08],[0x48,0x54,0x54,0x54,0x20],
+[0x04,0x3f,0x44,0x40,0x20],[0x3c,0x40,0x40,0x20,0x7c],[0x1c,0x20,0x40,0x20,0x1c],[0x3c,0x40,0x30,0x40,0x3c],
+[0x44,0x28,0x10,0x28,0x44],[0x0c,0x50,0x50,0x50,0x3c],[0x44,0x64,0x54,0x4c,0x44],[0x00,0x08,0x36,0x41,0x00],
+[0x00,0x00,0x7f,0x00,0x00],[0x00,0x41,0x36,0x08,0x00],[0x10,0x08,0x08,0x10,0x08],
+];
+/*ENDFONT*/
+  /*LAYOUT*/
+  const PAD = 2, CELL_W = 6, ROW_GAP = 2;
+  function layout(cols, cssWidth) {
+    const totalW = cols * CELL_W - 1 + 2 * PAD;
+    const totalH = 7 * 2 + ROW_GAP + 2 * PAD;
+    const pitch = cssWidth / totalW;
+    return { totalW, totalH, pitch, height: totalH * pitch };
   }
-  function render() {
-    const text = state.str.IBIS || "";
-    const [top = "", bottom = ""] = text.split("@");
+  /*ENDLAYOUT*/
+
+  function draw() {
+    const [top, bottom] = lastLines;
     // IBIS-2 has 20 characters per line, IBIS-1 has 16: follow whatever the bus sends.
     const cols = Math.min(40, Math.max(16, top.length, bottom.length)) || 20;
-    ensureRows(cols);
-    [top, bottom].forEach((line, r) => {
-      for (let i = 0; i < cols; i++) rows[r][i].textContent = line[i] === undefined || line[i] === " " ? "" : line[i];
+    const cssW = wrap.clientWidth;
+    if (!cssW) return;
+    const L = layout(cols, cssW);
+    const dpr = window.devicePixelRatio || 1;
+    lcd.style.height = L.height + "px";
+    lcd.width = Math.round(cssW * dpr);
+    lcd.height = Math.round(L.height * dpr);
+    const ctx = lcd.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const css = getComputedStyle(document.documentElement);
+    const ink = css.getPropertyValue("--lcd-ink").trim();
+    ctx.fillStyle = css.getPropertyValue("--lcd").trim();
+    ctx.fillRect(0, 0, cssW, L.height);
+
+    const r = L.pitch * 0.42, lit = [], faint = [], other = [];
+    [top, bottom].forEach((line, row) => {
+      for (let c = 0; c < cols; c++) {
+        const ch = line[c] || " ";
+        const code = ch.charCodeAt(0);
+        const x0 = (PAD + c * CELL_W) * L.pitch;
+        const y0 = (PAD + row * (7 + ROW_GAP)) * L.pitch;
+        const glyph = code >= 32 && code <= 126 ? GLYPHS[code - 32] : null;
+        for (let x = 0; x < 5; x++) {
+          for (let y = 0; y < 7; y++) {
+            const on = glyph ? (glyph[x] >> y) & 1 : 0;
+            (on ? lit : faint).push([x0 + (x + 0.5) * L.pitch, y0 + (y + 0.5) * L.pitch]);
+          }
+        }
+        // Characters outside plain ASCII (umlauts, accents) are drawn as text in the same cell.
+        if (!glyph && ch !== " ") other.push([ch, x0 + 2.5 * L.pitch, y0 + 3.5 * L.pitch]);
+      }
     });
-    lcd.classList.toggle("off", text === "");
+    const dots = (list, color) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      for (const [x, y] of list) { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, Math.PI * 2); }
+      ctx.fill();
+    };
+    dots(faint, "rgba(31, 42, 18, .1)");
+    dots(lit, ink);
+    if (other.length) {
+      ctx.fillStyle = ink;
+      ctx.font = `700 ${L.pitch * 8}px "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const [ch, x, y] of other) ctx.fillText(ch, x, y);
+    }
+    lcd.setAttribute("aria-label", lastLines.some(Boolean) ? "IBIS display: " + top.trim() + ", " + bottom.trim() : "IBIS display, off");
+  }
+  new ResizeObserver(() => { lastDrawKey = ""; draw(); }).observe(wrap);
+
+  function render() {
+    const [top = "", bottom = ""] = (state.str.IBIS || "").split("@");
+    const key = top + "@" + bottom;
+    if (key !== lastDrawKey) { lastLines = [top, bottom]; lastDrawKey = key; draw(); }
 
     const mode = state.vars.IBIS_mode;
     $("mode").textContent = mode === undefined ? "-" : (MODES[mode] || "Mode " + mode);
@@ -206,11 +263,15 @@
     const el = $("conn");
     el.textContent = on ? "Connected" : "Reconnecting";
     el.classList.toggle("on", on);
-    $("msg").textContent = on ? "" : "Lost the connection to the PC. Check that OMSI is running and both are on the same Wi-Fi.";
+    $("msg").textContent = on ? ""
+      : (fails >= 3 && !everConnected)
+        ? "Can't connect. If a PIN is set in omsi_ibis_mirror.ini, open this page with ?pin=YOURPIN. Otherwise check that OMSI is running and that both devices are on the same Wi-Fi."
+        : "Lost the connection to the PC. Check that OMSI is running and that both devices are on the same Wi-Fi.";
   }
   function connect() {
-    ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
-    ws.onopen = () => { retry = 0; setConn(true); };
+    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws" + (pin ? "?pin=" + encodeURIComponent(pin) : "");
+    ws = new WebSocket(url);
+    ws.onopen = () => { retry = 0; fails = 0; everConnected = true; setConn(true); };
     ws.onmessage = (e) => {
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
@@ -218,7 +279,7 @@
       else if (m.t === "d") { Object.assign(state.vars, m.vars); Object.assign(state.sys, m.sys); Object.assign(state.str, m.str); }
       render();
     };
-    ws.onclose = () => { setConn(false); render(); setTimeout(connect, Math.min(3000, 500 + 500 * retry++)); };
+    ws.onclose = () => { fails++; setConn(false); render(); setTimeout(connect, Math.min(3000, 500 + 500 * retry++)); };
   }
   render();
   connect();

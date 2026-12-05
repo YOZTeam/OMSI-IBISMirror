@@ -7,7 +7,11 @@ version.workspace = true
 
 [lib]
 name = "omsi_ibis_mirror"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Milestone 1 is std-only on purpose: nothing to go wrong inside OMSI's process.
+
+[[bin]]
+name = "simulator"
+path = "src/bin/simulator.rs"
