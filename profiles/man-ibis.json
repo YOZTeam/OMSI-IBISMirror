@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "id": "man-ibis",
+  "name": "MAN IBIS (OMSI 2 default buses)",
+  "detect": { "present": ["IBIS", "IBIS_mode"] },
+  "names": {
+    "vars": [
+      "Velocity", "door_0",
+      "IBIS_mode", "IBIS_input", "IBIS_input_count", "IBIS_Route", "IBIS_LinieKurs",
+      "IBIS_TerminusIndex", "IBIS_TerminusCode", "IBIS_RouteIndex", "IBIS_busstop",
+      "IBIS_busstop_entwerter_ist"
+    ],
+    "strings": [
+      "IBIS", "IBIS_cabindisplay", "IBIS_busstop_name", "IBIS_terminus_name",
+      "IBIS_Complex_Line", "IBIS_Delay_min", "IBIS_Delay_sec", "IBIS_Delay_state"
+    ],
+    "sysvars": ["Time"],
+    "triggers": [
+      "IBIS_0", "IBIS_1", "IBIS_2", "IBIS_3", "IBIS_4", "IBIS_5", "IBIS_6", "IBIS_7", "IBIS_8", "IBIS_9",
+      "IBIS_loeschen", "IBIS_eingabe",
+      "IBIS_setmode_linie_kurs", "IBIS_setmode_route", "IBIS_setmode_ziel",
+      "IBIS_vor", "IBIS_vor_stumm", "IBIS_rueck"
+    ]
+  },
+  "widgets": [
+    { "type": "dotmatrix", "string": "IBIS", "separator": "@", "rows": 2, "minCols": 16 },
+    {
+      "type": "info",
+      "items": [
+        {
+          "label": "Mode", "var": "IBIS_mode",
+          "map": { "0": "Idle", "1": "Line/Course", "2": "Route", "3": "Destination", "4": "Route error", "6": "Destination error", "8": "Destination shown" }
+        },
+        { "label": "Delay", "template": "{IBIS_Delay_state}{IBIS_Delay_min}:{IBIS_Delay_sec}", "trim": true },
+        { "label": "Interior display", "template": "{IBIS_cabindisplay}", "wide": true }
+      ]
+    },
+    {
+      "type": "keys",
+      "rows": [
+        [
+          { "label": "Line/Course", "trigger": "IBIS_setmode_linie_kurs", "style": "mode" },
+          { "label": "Route", "trigger": "IBIS_setmode_route", "style": "mode" },
+          { "label": "Destination", "trigger": "IBIS_setmode_ziel", "style": "mode" }
+        ],
+        [ { "label": "1", "trigger": "IBIS_1" }, { "label": "2", "trigger": "IBIS_2" }, { "label": "3", "trigger": "IBIS_3" } ],
+        [ { "label": "4", "trigger": "IBIS_4" }, { "label": "5", "trigger": "IBIS_5" }, { "label": "6", "trigger": "IBIS_6" } ],
+        [ { "label": "7", "trigger": "IBIS_7" }, { "label": "8", "trigger": "IBIS_8" }, { "label": "9", "trigger": "IBIS_9" } ],
+        [
+          { "label": "Clear", "trigger": "IBIS_loeschen", "style": "clear" },
+          { "label": "0", "trigger": "IBIS_0" },
+          { "label": "OK", "trigger": "IBIS_eingabe", "style": "ok" }
+        ],
+        [
+          { "label": "Prev stop", "trigger": "IBIS_rueck", "style": "stop" },
+          { "label": "Next stop", "trigger": "IBIS_vor", "style": "stop" },
+          { "label": "Next, silent", "trigger": "IBIS_vor_stumm", "style": "stop" }
+        ]
+      ]
+    }
+  ]
+}

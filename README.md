@@ -3,7 +3,7 @@
 Mirror the IBIS of an OMSI 2 bus to a phone: the classic MAN IBIS and custom units
 (INEO, Almex, ...), driven by per-unit profiles. GPL-3.0-or-later.
 
-**Status: milestone 2 works in OMSI on the MAN NL/NG. Phase A (polish) is written but not yet built or tested.** Milestone 1 ran in OMSI on the MAN NL/NG. The plugin
+**Status: milestone 2 and Phase A work in OMSI on the MAN NL/NG. Phase B (profiles) is written, not yet built in CI.** Milestone 1 ran in OMSI on the MAN NL/NG. The plugin
 mirrors the variables listed in its `.opl` to phones through a built-in web server, and presses IBIS keys
 sent from the phone's keypad. It also still logs everything to `omsi_ibis_mirror.log` next to the DLL.
 
@@ -11,6 +11,12 @@ sent from the phone's keypad. It also still logs everything to `omsi_ibis_mirror
 Start OMSI with the plugin installed, then open `http://localhost:8765/connect` on the PC. It shows the address
 to open on the phone, with a copy button. The same address is written to the log. The phone and the PC must be
 on the same Wi-Fi. Allow OMSI through the Windows firewall (private network) when Windows asks.
+
+## Profiles
+What the phone shows is described by profile files (JSON), not hard-coded. The MAN IBIS profile is built in.
+The page picks the profile that matches the bus automatically; the picker in the header can override it, and
+**Raw values** lists everything the bus delivers. See `docs/profiles.md` for the format. Your own profiles go
+in `plugins\ibis-profiles\` next to the DLL.
 
 ## Settings (optional)
 Copy `omsi_ibis_mirror.ini` next to the DLL and restart OMSI after changing it.

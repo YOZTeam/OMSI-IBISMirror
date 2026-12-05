@@ -10,6 +10,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+/// Shipped with the DLL so the MAN buses work even without an ibis-profiles folder.
+const BUILTIN_PROFILE: &str = include_str!("../../../profiles/man-ibis.json");
+const BUILTIN_PROFILE_FILE: &str = "man-ibis.json";
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Page for the PC itself (never served to phones, it shows the PIN).
@@ -183,9 +186,54 @@ fn handle(mut stream: TcpStream, peer: IpAddr, state: &'static State) {
                 .replace("__COUNT__", &count.to_string());
             respond(&mut stream, "200 OK", "text/html; charset=utf-8", &body);
         }
+        "/api/profiles" => {
+            let body = profiles_json(&state.dir);
+            respond(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
         "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML),
         _ => respond(&mut stream, "404 Not Found", "text/plain", "Not found"),
     }
+}
+
+/// Profiles are plain JSON files that only the phone's browser parses. The plugin hands the raw text over
+/// as `{"files":[{"name":..,"builtin":..,"text":".."}]}`, so a broken file can only break itself.
+/// A file in `ibis-profiles/` with the built-in's name replaces the built-in.
+fn profiles_json(dir: &std::path::Path) -> String {
+    const MAX_FILES: usize = 32;
+    const MAX_BYTES: u64 = 256 * 1024;
+    let mut files: Vec<(String, String, bool)> = Vec::new(); // name, text, builtin
+    if let Ok(entries) = std::fs::read_dir(dir.join("ibis-profiles")) {
+        let mut paths: Vec<_> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+            .collect();
+        paths.sort();
+        for path in paths.into_iter().take(MAX_FILES) {
+            let small = std::fs::metadata(&path).map(|m| m.len() <= MAX_BYTES).unwrap_or(false);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let (true, Ok(text)) = (small, std::fs::read_to_string(&path)) {
+                files.push((name, text, false));
+            }
+        }
+    }
+    if !files.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(BUILTIN_PROFILE_FILE)) {
+        files.insert(0, (BUILTIN_PROFILE_FILE.to_string(), BUILTIN_PROFILE.to_string(), true));
+    }
+
+    let mut out = String::from("{\"files\":[");
+    for (i, (name, text, builtin)) in files.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        crate::json_str(&mut out, name);
+        out.push_str(&format!(",\"builtin\":{builtin},\"text\":"));
+        crate::json_str(&mut out, text);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 // ---------------------------------------------------------------- WebSocket session
@@ -418,5 +466,24 @@ mod tests {
         assert_eq!(query_param("pin=ab12&x=1", "pin"), Some("ab12"));
         assert_eq!(query_param("x=1&pin=ab12", "pin"), Some("ab12"));
         assert_eq!(query_param("", "pin"), None);
+    }
+
+    #[test]
+    fn builtin_profile_is_listed_and_overridable() {
+        let dir = std::env::temp_dir().join("omsi-ibis-mirror-test-profiles");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ibis-profiles")).unwrap();
+
+        let plain = profiles_json(&dir);
+        assert!(plain.starts_with("{\"files\":[{\"name\":\"man-ibis.json\",\"builtin\":true"));
+
+        std::fs::write(dir.join("ibis-profiles").join("MAN-IBIS.JSON"), "{\"id\":\"mine\"}").unwrap();
+        std::fs::write(dir.join("ibis-profiles").join("other.json"), "{ not json").unwrap();
+        std::fs::write(dir.join("ibis-profiles").join("readme.txt"), "ignored").unwrap();
+        let both = profiles_json(&dir);
+        assert!(both.contains("\"builtin\":false"));
+        assert!(!both.contains("\"builtin\":true"), "the user's file replaces the built-in");
+        assert!(both.contains("other.json") && !both.contains("readme.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

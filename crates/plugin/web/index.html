@@ -73,84 +73,60 @@
     cursor: pointer;
   }
   button.mode { background: var(--key-mode); font-size: .9rem; }
+  button.keywide { grid-column: span 2; }
   button.stop { background: #5a5a4c; font-size: .95rem; }
   button.ok { background: var(--key-ok); }
   button.clear { background: var(--key-clear); font-size: .95rem; }
   button.down, button:active { transform: translateY(2px); box-shadow: 0 1px 0 rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.08); }
   button:disabled { opacity: .35; }
   button:focus-visible { outline: 3px solid #1f5f9a; outline-offset: 2px; }
+
+  .bar { display: flex; align-items: center; gap: 10px; }
+  .bar select { font: inherit; font-size: .85rem; padding: 4px 6px; border-radius: 5px; border: 1px solid #a49d88; background: #e4dfd0; color: #2b2b27; max-width: 55%; }
+  #ui { display: flex; flex-direction: column; gap: 14px; }
+  .info .wide { grid-column: 1 / -1; }
+  .raw { font: .8rem/1.5 var(--lcd-font); background: rgba(255,255,255,.28); border-radius: 5px; padding: 8px 10px; overflow-x: auto; }
+  .raw table { border-collapse: collapse; width: 100%; }
+  .raw td { padding: 1px 8px 1px 0; vertical-align: top; word-break: break-all; }
+  .raw td:first-child { color: #5b584c; white-space: nowrap; }
+  .note { font-size: .85rem; color: #4a483d; background: rgba(255,255,255,.28); border-radius: 5px; padding: 8px 10px; }
+  .note.err { color: #6a2a20; }
   #msg { min-height: 1.2em; font-size: .85rem; color: #6a3a2f; text-align: center; }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <strong>IBIS-2 mirror</strong>
-    <span id="conn">Connecting</span>
+    <strong>IBIS mirror</strong>
+    <span class="bar">
+      <select id="profile" aria-label="IBIS profile"></select>
+      <span id="conn">Connecting</span>
+    </span>
   </header>
-
-  <div class="window"><div id="lcdwrap"><canvas id="lcd" role="img" aria-label="IBIS display, off"></canvas></div></div>
-
-  <div class="info">
-    <div><small>Mode</small><b id="mode">-</b></div>
-    <div><small>Delay</small><b id="delay">-</b></div>
-    <div style="grid-column: 1 / -1"><small>Interior display</small><b id="cab">-</b></div>
-  </div>
-
-  <div class="pad" id="pad"></div>
+  <div id="ui"></div>
   <div id="msg" aria-live="polite"></div>
 </main>
 
 <script>
 (() => {
-  const LAYOUT = [
-    [["Line/Course", "IBIS_setmode_linie_kurs", "mode"], ["Route", "IBIS_setmode_route", "mode"], ["Destination", "IBIS_setmode_ziel", "mode"]],
-    [["1", "IBIS_1"], ["2", "IBIS_2"], ["3", "IBIS_3"]],
-    [["4", "IBIS_4"], ["5", "IBIS_5"], ["6", "IBIS_6"]],
-    [["7", "IBIS_7"], ["8", "IBIS_8"], ["9", "IBIS_9"]],
-    [["Clear", "IBIS_loeschen", "clear"], ["0", "IBIS_0"], ["OK", "IBIS_eingabe", "ok"]],
-    [["Prev stop", "IBIS_rueck", "stop"], ["Next stop", "IBIS_vor", "stop"], ["Next, silent", "IBIS_vor_stumm", "stop"]],
-  ];
-  const MODES = { 0: "Idle", 1: "Line/Course", 2: "Route", 3: "Destination", 4: "Route error", 6: "Destination error", 8: "Destination shown" };
-
   const $ = (id) => document.getElementById(id);
-  const lcd = $("lcd"), wrap = $("lcdwrap"), pad = $("pad");
+  const ui = $("ui"), picker = $("profile");
   const state = { vars: {}, sys: {}, str: {}, keys: [] };
   let ws = null, retry = 0, fails = 0, everConnected = false;
-  let lastLines = ["", ""], lastDrawKey = "";
+  let profiles = [];          // parsed profiles, plus {error} entries for broken files
+  let chosen = "auto";        // "auto", a profile id, or "raw"
+  try { chosen = localStorage.getItem("ibis-profile") || "auto"; } catch {}
+  let current = null;         // { key, widgets: [{ update() }] }
 
   // The PIN comes from ?pin=... once; the browser remembers it afterwards.
   let pin = new URLSearchParams(location.search).get("pin");
   try { if (pin) localStorage.setItem("ibis-pin", pin); else pin = localStorage.getItem("ibis-pin"); } catch {}
 
-  // ---- keypad
-  const buttons = {};
-  for (const line of LAYOUT) {
-    const div = document.createElement("div");
-    div.className = "line";
-    for (const [label, trigger, kind] of line) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = label;
-      b.disabled = true;
-      if (kind) b.classList.add(kind);
-      b.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        b.classList.add("down");
-        if (navigator.vibrate) navigator.vibrate(8);
-        press(trigger);
-      });
-      for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => b.classList.remove("down"));
-      buttons[trigger] = b;
-      div.appendChild(b);
-    }
-    pad.appendChild(div);
-  }
-  function press(trigger) {
-    if (ws && ws.readyState === 1) ws.send("key " + trigger);
-  }
+  // ---- data access
+  const has = (name) => name in state.vars || name in state.str || name in state.sys;
+  const get = (name) => (name in state.vars ? state.vars[name] : name in state.str ? state.str[name] : state.sys[name]);
 
-  // ---- display: a 5x7 dot matrix, like the real unit
+  // ---- 5x7 dot-matrix font, like the real unit
   /*FONT*/
 // Classic 5x7 dot-matrix glyphs for ASCII 32..126: five columns per glyph, bit 0 is the top dot.
 const GLYPHS = [
@@ -190,72 +166,274 @@ const GLYPHS = [
   }
   /*ENDLAYOUT*/
 
-  function draw() {
-    const [top, bottom] = lastLines;
-    // IBIS-2 has 20 characters per line, IBIS-1 has 16: follow whatever the bus sends.
-    const cols = Math.min(40, Math.max(16, top.length, bottom.length)) || 20;
-    const cssW = wrap.clientWidth;
-    if (!cssW) return;
-    const L = layout(cols, cssW);
-    const dpr = window.devicePixelRatio || 1;
-    lcd.style.height = L.height + "px";
-    lcd.width = Math.round(cssW * dpr);
-    lcd.height = Math.round(L.height * dpr);
-    const ctx = lcd.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const css = getComputedStyle(document.documentElement);
-    const ink = css.getPropertyValue("--lcd-ink").trim();
-    ctx.fillStyle = css.getPropertyValue("--lcd").trim();
-    ctx.fillRect(0, 0, cssW, L.height);
+  // ---- widgets: each factory returns { el, update() }
+  function dotmatrix(cfg) {
+    const wrap = document.createElement("div");
+    wrap.className = "window";
+    const inner = document.createElement("div");
+    inner.id = "lcdwrap";
+    const canvas = document.createElement("canvas");
+    canvas.id = "lcd";
+    canvas.setAttribute("role", "img");
+    inner.appendChild(canvas);
+    wrap.appendChild(inner);
+    let lines = ["", ""], lastKey = "";
 
-    const r = L.pitch * 0.42, lit = [], faint = [], other = [];
-    [top, bottom].forEach((line, row) => {
-      for (let c = 0; c < cols; c++) {
-        const ch = line[c] || " ";
-        const code = ch.charCodeAt(0);
-        const x0 = (PAD + c * CELL_W) * L.pitch;
-        const y0 = (PAD + row * (7 + ROW_GAP)) * L.pitch;
-        const glyph = code >= 32 && code <= 126 ? GLYPHS[code - 32] : null;
-        for (let x = 0; x < 5; x++) {
-          for (let y = 0; y < 7; y++) {
-            const on = glyph ? (glyph[x] >> y) & 1 : 0;
-            (on ? lit : faint).push([x0 + (x + 0.5) * L.pitch, y0 + (y + 0.5) * L.pitch]);
+    function draw() {
+      const cssW = inner.clientWidth;
+      if (!cssW) return;
+      const [top, bottom] = lines;
+      // IBIS-2 has 20 characters per line, IBIS-1 has 16: follow whatever the bus sends.
+      const cols = Math.min(40, Math.max(cfg.minCols || 16, top.length, bottom.length)) || 20;
+      const L = layout(cols, cssW);
+      const dpr = window.devicePixelRatio || 1;
+      canvas.style.height = L.height + "px";
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(L.height * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const css = getComputedStyle(document.documentElement);
+      const ink = css.getPropertyValue("--lcd-ink").trim();
+      ctx.fillStyle = css.getPropertyValue("--lcd").trim();
+      ctx.fillRect(0, 0, cssW, L.height);
+
+      const r = L.pitch * 0.42, lit = [], faint = [], other = [];
+      [top, bottom].forEach((line, row) => {
+        for (let c = 0; c < cols; c++) {
+          const ch = line[c] || " ";
+          const code = ch.charCodeAt(0);
+          const x0 = (PAD + c * CELL_W) * L.pitch;
+          const y0 = (PAD + row * (7 + ROW_GAP)) * L.pitch;
+          const glyph = code >= 32 && code <= 126 ? GLYPHS[code - 32] : null;
+          for (let x = 0; x < 5; x++) {
+            for (let y = 0; y < 7; y++) {
+              const on = glyph ? (glyph[x] >> y) & 1 : 0;
+              (on ? lit : faint).push([x0 + (x + 0.5) * L.pitch, y0 + (y + 0.5) * L.pitch]);
+            }
           }
+          // Characters outside plain ASCII (umlauts, accents) are drawn as text in the same cell.
+          if (!glyph && ch !== " ") other.push([ch, x0 + 2.5 * L.pitch, y0 + 3.5 * L.pitch]);
         }
-        // Characters outside plain ASCII (umlauts, accents) are drawn as text in the same cell.
-        if (!glyph && ch !== " ") other.push([ch, x0 + 2.5 * L.pitch, y0 + 3.5 * L.pitch]);
+      });
+      const dots = (list, color) => {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        for (const [x, y] of list) { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, Math.PI * 2); }
+        ctx.fill();
+      };
+      dots(faint, "rgba(31, 42, 18, .1)");
+      dots(lit, ink);
+      if (other.length) {
+        ctx.fillStyle = ink;
+        ctx.font = `700 ${L.pitch * 8}px "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (const [ch, x, y] of other) ctx.fillText(ch, x, y);
       }
-    });
-    const dots = (list, color) => {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      for (const [x, y] of list) { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, Math.PI * 2); }
-      ctx.fill();
-    };
-    dots(faint, "rgba(31, 42, 18, .1)");
-    dots(lit, ink);
-    if (other.length) {
-      ctx.fillStyle = ink;
-      ctx.font = `700 ${L.pitch * 8}px "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      for (const [ch, x, y] of other) ctx.fillText(ch, x, y);
+      canvas.setAttribute("aria-label", lines.some(Boolean) ? "IBIS display: " + top.trim() + ", " + bottom.trim() : "IBIS display, off");
     }
-    lcd.setAttribute("aria-label", lastLines.some(Boolean) ? "IBIS display: " + top.trim() + ", " + bottom.trim() : "IBIS display, off");
+    new ResizeObserver(() => { lastKey = ""; draw(); }).observe(inner);
+    return {
+      el: wrap,
+      update() {
+        const parts = String(get(cfg.string) ?? "").split(cfg.separator || "@");
+        const key = parts.join("\u0001");
+        if (key === lastKey) return;
+        lastKey = key;
+        lines = [parts[0] || "", parts[1] || ""];
+        draw();
+      },
+    };
   }
-  new ResizeObserver(() => { lastDrawKey = ""; draw(); }).observe(wrap);
+
+  function fill(template, trim) {
+    let found = false;
+    const out = template.replace(/\{([^}]+)\}/g, (_, name) => {
+      if (!has(name)) return "";
+      found = true;
+      const v = String(get(name));
+      return trim ? v.trim() : v;
+    });
+    return found ? out : "-";
+  }
+
+  function info(cfg) {
+    const box = document.createElement("div");
+    box.className = "info";
+    const items = (cfg.items || []).map((it) => {
+      const cell = document.createElement("div");
+      if (it.wide) cell.className = "wide";
+      const small = document.createElement("small");
+      small.textContent = it.label || "";
+      const value = document.createElement("b");
+      cell.append(small, value);
+      box.appendChild(cell);
+      return () => {
+        if (it.template) value.textContent = fill(it.template, it.trim);
+        else if (it.var || it.string) {
+          const name = it.var || it.string;
+          const raw = has(name) ? get(name) : undefined;
+          value.textContent = raw === undefined ? "-" : (it.map && String(raw) in it.map ? it.map[String(raw)] : String(raw));
+        }
+      };
+    });
+    return { el: box, update() { items.forEach((f) => f()); } };
+  }
+
+  function keys(cfg) {
+    const pad = document.createElement("div");
+    pad.className = "pad";
+    const buttons = [];
+    for (const row of cfg.rows || []) {
+      const line = document.createElement("div");
+      line.className = "line";
+      for (const k of row) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = k.label || k.trigger;
+        b.disabled = true;
+        if (k.style) b.classList.add(k.style);
+        b.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          b.classList.add("down");
+          if (navigator.vibrate) navigator.vibrate(8);
+          if (ws && ws.readyState === 1) ws.send("key " + k.trigger);
+        });
+        for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => b.classList.remove("down"));
+        buttons.push([b, k.trigger]);
+        line.appendChild(b);
+      }
+      pad.appendChild(line);
+    }
+    return {
+      el: pad,
+      update() {
+        const live = ws && ws.readyState === 1;
+        for (const [b, trigger] of buttons) b.disabled = !(live && state.keys.includes(trigger));
+      },
+    };
+  }
+
+  // Everything the bus delivers, for people writing a profile.
+  function raw() {
+    const box = document.createElement("div");
+    box.className = "raw";
+    return {
+      el: box,
+      update() {
+        const rows = [];
+        for (const [group, data] of [["var", state.vars], ["string", state.str], ["sysvar", state.sys]]) {
+          for (const name of Object.keys(data).sort()) rows.push([group, name, data[name]]);
+        }
+        const table = document.createElement("table");
+        for (const [group, name, value] of rows) {
+          const tr = table.insertRow();
+          tr.insertCell().textContent = group;
+          tr.insertCell().textContent = name;
+          tr.insertCell().textContent = JSON.stringify(value);
+        }
+        box.replaceChildren(table);
+        if (!rows.length) box.textContent = "Nothing received yet. Is a bus loaded and powered?";
+      },
+    };
+  }
+
+  const FACTORIES = { dotmatrix, info, keys };
+
+  // ---- profiles
+  function activeProfile() {
+    if (chosen === "raw") return null;
+    if (chosen !== "auto") return profiles.find((p) => p.id === chosen) || null;
+    let best = null, score = -1;
+    for (const p of profiles) {
+      if (p.error) continue;
+      const need = (p.detect && p.detect.present) || [];
+      if (need.length && need.every(has) && need.length > score) { best = p; score = need.length; }
+    }
+    return best;
+  }
+
+  function buildUi(profile) {
+    ui.replaceChildren();
+    const widgets = [];
+    if (!profile) {
+      const w = raw();
+      const note = document.createElement("div");
+      note.className = "note";
+      note.textContent = chosen === "raw"
+        ? "Raw view: every value the bus delivers."
+        : "No profile matches this bus yet. Here is everything it delivers; use it to write a profile.";
+      ui.append(note, w.el);
+      widgets.push(w);
+    } else {
+      for (const cfg of profile.widgets || []) {
+        const make = FACTORIES[cfg.type];
+        if (!make) {
+          const note = document.createElement("div");
+          note.className = "note err";
+          note.textContent = `Profile "${profile.name}": unknown widget type "${cfg.type}".`;
+          ui.appendChild(note);
+          continue;
+        }
+        const w = make(cfg);
+        ui.appendChild(w.el);
+        widgets.push(w);
+      }
+    }
+    for (const p of profiles) {
+      if (!p.error) continue;
+      const note = document.createElement("div");
+      note.className = "note err";
+      note.textContent = `Profile file ${p.file} is not valid JSON: ${p.error}`;
+      ui.appendChild(note);
+    }
+    return widgets;
+  }
+
+  function fillPicker() {
+    picker.replaceChildren();
+    const add = (value, label) => { const o = document.createElement("option"); o.value = value; o.textContent = label; picker.appendChild(o); };
+    const auto = activeProfile();
+    add("auto", "Auto" + (chosen === "auto" ? (auto ? ": " + auto.name : ": none found") : ""));
+    for (const p of profiles) if (!p.error) add(p.id, p.name);
+    add("raw", "Raw values");
+    picker.value = [...picker.options].some((o) => o.value === chosen) ? chosen : "auto";
+  }
+  picker.addEventListener("change", () => {
+    chosen = picker.value;
+    try { localStorage.setItem("ibis-profile", chosen); } catch {}
+    current = null;
+    render();
+  });
 
   function render() {
-    const [top = "", bottom = ""] = (state.str.IBIS || "").split("@");
-    const key = top + "@" + bottom;
-    if (key !== lastDrawKey) { lastLines = [top, bottom]; lastDrawKey = key; draw(); }
+    const profile = activeProfile();
+    const key = (profile ? profile.id : "none:" + chosen) + "|" + profiles.length;
+    if (!current || current.key !== key) {
+      current = { key, widgets: buildUi(profile) };
+      fillPicker();
+    } else if (chosen === "auto") {
+      fillPicker();
+    }
+    current.widgets.forEach((w) => w.update());
+  }
 
-    const mode = state.vars.IBIS_mode;
-    $("mode").textContent = mode === undefined ? "-" : (MODES[mode] || "Mode " + mode);
-    const s = state.str;
-    $("delay").textContent = s.IBIS_Delay_min === undefined ? "-" : `${(s.IBIS_Delay_state || "").trim()}${(s.IBIS_Delay_min || "").trim() || "0"}:${s.IBIS_Delay_sec || "0"}`;
-    $("cab").textContent = s.IBIS_cabindisplay || "-";
-    for (const [trigger, b] of Object.entries(buttons)) b.disabled = !(ws && ws.readyState === 1 && state.keys.includes(trigger));
+  async function loadProfiles() {
+    try {
+      const res = await fetch("/api/profiles", { cache: "no-store" });
+      const data = await res.json();
+      profiles = data.files.map((f) => {
+        try {
+          const p = JSON.parse(f.text);
+          if (!p || typeof p !== "object" || !p.id) throw new Error('missing "id"');
+          return p;
+        } catch (e) {
+          return { error: String(e.message || e), file: f.name };
+        }
+      });
+    } catch { profiles = []; }
+    current = null;
+    render();
   }
 
   // ---- connection
@@ -281,7 +459,7 @@ const GLYPHS = [
     };
     ws.onclose = () => { fails++; setConn(false); render(); setTimeout(connect, Math.min(3000, 500 + 500 * retry++)); };
   }
-  render();
+  loadProfiles();
   connect();
 })();
 </script>

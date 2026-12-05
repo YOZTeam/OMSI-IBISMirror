@@ -135,6 +135,9 @@ pub(crate) struct State {
     pub sysvars: Vec<AtomicU32>,
     /// Strings change rarely. The callback uses `try_lock` and skips a frame if busy.
     pub strings: Vec<Mutex<String>>,
+    /// True once OMSI has called us for that string at least once, even with an empty text.
+    /// Tells the phone which strings really exist on the current bus.
+    pub str_seen: Vec<AtomicBool>,
     /// Frames left to hold each trigger active; set by the worker, consumed in AccessTrigger.
     pub press: Vec<AtomicU8>,
     /// Trigger indexes waiting to be pressed (from a phone or the .cmd file).
@@ -226,6 +229,9 @@ impl State {
         let sys = num_map(&self.lists.sysvars, &self.sysvars);
         let mut strs = String::new();
         for (i, m) in self.strings.iter().enumerate() {
+            if !self.str_seen[i].load(Ordering::Relaxed) {
+                continue; // not on this bus: leave it out so phones can tell
+            }
             let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
             let mut raw = String::new();
             json_str(&mut raw, &cur);
@@ -339,7 +345,7 @@ fn worker_loop(state: &'static State) {
     let mut last_vars = vec![f32::NAN.to_bits(); state.vars.len()];
     let mut last_sys = vec![f32::NAN; state.sysvars.len()];
     let mut last_str: Vec<String> = vec![String::new(); state.strings.len()];
-    let mut str_seen = vec![false; state.strings.len()];
+    let mut last_seen = vec![false; state.strings.len()];
     let mut tick: u64 = 0;
 
     // One tick = 50 ms (20 updates per second to phones).
@@ -376,10 +382,10 @@ fn worker_loop(state: &'static State) {
         for (i, m) in state.strings.iter().enumerate() {
             // A blocking lock is fine here: this is not OMSI's thread.
             let cur = m.lock().map(|g| g.clone()).unwrap_or_default();
-            if !cur.is_empty() {
-                str_seen[i] = true;
-            }
-            if cur != last_str[i] {
+            let seen = state.str_seen[i].load(Ordering::Relaxed);
+            // Also report a string the first time it exists, even if it is empty.
+            if cur != last_str[i] || (seen && !last_seen[i]) {
+                last_seen[i] = seen;
                 let _ = writeln!(file, "[{t:8.2}] string {} = {cur:?}", state.lists.strings[i]);
                 let mut raw = String::new();
                 json_str(&mut raw, &cur);
@@ -440,13 +446,14 @@ fn worker_loop(state: &'static State) {
         .filter(|(_, a)| a.load(Ordering::Relaxed) == f32::NAN.to_bits())
         .map(|(i, _)| state.lists.vars[i].as_str())
         .collect();
-    let never_strs: Vec<&str> = str_seen
+    let never_strs: Vec<&str> = state
+        .str_seen
         .iter()
         .enumerate()
-        .filter(|(_, seen)| !**seen)
+        .filter(|(_, seen)| !seen.load(Ordering::Relaxed))
         .map(|(i, _)| state.lists.strings[i].as_str())
         .collect();
-    let _ = writeln!(file, "--- never received a value: vars {never_vars:?}; strings (never non-empty) {never_strs:?}");
+    let _ = writeln!(file, "--- never received a value: vars {never_vars:?}; strings (never called) {never_strs:?}");
     let _ = writeln!(file, "--- session end");
     let _ = file.flush();
 }
@@ -475,6 +482,7 @@ fn init(dir: PathBuf, lists: Lists, settings: Settings) -> Option<&'static State
         vars: new_floats(lists.vars.len()),
         sysvars: new_floats(lists.sysvars.len()),
         strings: (0..lists.strings.len()).map(|_| Mutex::new(String::new())).collect(),
+        str_seen: (0..lists.strings.len()).map(|_| AtomicBool::new(false)).collect(),
         press: (0..lists.triggers.len()).map(|_| AtomicU8::new(0)).collect(),
         keyq: Mutex::new(VecDeque::new()),
         subs: Mutex::new(Vec::new()),
@@ -560,6 +568,7 @@ pub unsafe extern "system" fn AccessStringVariable(index: u16, text: *const u16,
         return;
     }
     let Some(slot) = state.strings.get(index as usize) else { return };
+    state.str_seen[index as usize].store(true, Ordering::Relaxed);
 
     // Read up to the terminator, with a hard cap so a bad buffer can't run away.
     let mut len = 0usize;
@@ -577,6 +586,19 @@ pub unsafe extern "system" fn AccessStringVariable(index: u16, text: *const u16,
     }
 }
 
+/// Uses up one frame of a pending key press. True while the key should read as pressed.
+/// A compare-exchange loop instead of `fetch_update`, which newer Rust versions renamed.
+fn take_press(p: &AtomicU8) -> bool {
+    let mut cur = p.load(Ordering::Relaxed);
+    while cur > 0 {
+        match p.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
 /// Called every frame for each entry of `[triggers]`. A key press is `active = true`
 /// for PRESS_FRAMES frames (OMSI fires the trigger on the rising edge), then false.
 ///
@@ -590,7 +612,7 @@ pub unsafe extern "system" fn AccessTrigger(index: u16, active: *mut bool) {
     let on = STATE
         .get()
         .and_then(|st| st.press.get(index as usize))
-        .map(|p| p.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok())
+        .map(take_press)
         .unwrap_or(false);
     unsafe { *active = on };
 }
@@ -687,6 +709,7 @@ fn apply(state: &State, ev: &Event) {
         }
         Kind::Str => {
             if let Some(i) = state.lists.strings.iter().position(|n| *n == ev.name) {
+                state.str_seen[i].store(true, Ordering::Relaxed);
                 if let Ok(mut g) = state.strings[i].lock() {
                     *g = ev.text.clone();
                 }
