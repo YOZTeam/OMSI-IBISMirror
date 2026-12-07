@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -61,7 +61,7 @@ jobs:
           Copy-Item profiles dist/plugins/ibis-profiles -Recurse
           Copy-Item README.md dist/
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: omsi-ibis-mirror-x86
           path: dist/
@@ -70,7 +70,7 @@ jobs:
       - name: Build replay simulator (64-bit)
         run: cargo build --release --bin simulator --target x86_64-pc-windows-msvc
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: ibis-simulator-x64
           path: target/x86_64-pc-windows-msvc/release/simulator.exe
